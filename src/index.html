@@ -1,0 +1,535 @@
+<!DOCTYPE html>
+<html lang="id" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="author" content="TcalaNU" />
+  <title>FastTransfer v2</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', '-apple-system', 'BlinkMacSystemFont', '"Segoe UI"', 'Roboto', 'sans-serif'],
+            mono: ['"JetBrains Mono"', '"Cascadia Code"', 'Consolas', 'ui-monospace', 'monospace'],
+          },
+        },
+      },
+    };
+  </script>
+  <style>
+    :root {
+      color-scheme: dark;
+    }
+
+    body {
+      background-color: #080c14;
+      background-image:
+        radial-gradient(ellipse 80% 45% at 50% -10%, rgba(99, 102, 241, 0.14), transparent 70%),
+        radial-gradient(ellipse 50% 35% at 95% 100%, rgba(16, 185, 129, 0.06), transparent 65%);
+    }
+
+    /* Custom subtle desktop scrollbars */
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: rgba(100, 116, 139, 0.28);
+      border-radius: 9999px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: rgba(148, 163, 184, 0.45);
+    }
+
+    /* Radar scanning animation for peer discovery empty state */
+    @keyframes radar-ping {
+      0% {
+        transform: scale(0.55);
+        opacity: 0.75;
+      }
+      100% {
+        transform: scale(1.75);
+        opacity: 0;
+      }
+    }
+    .radar-ring {
+      animation: radar-ping 2.4s cubic-bezier(0.2, 0.7, 0.4, 1) infinite;
+    }
+    .radar-ring-delayed {
+      animation: radar-ping 2.4s cubic-bezier(0.2, 0.7, 0.4, 1) 1.2s infinite;
+    }
+
+    /* Dropzone active hover state */
+    .dropzone-active {
+      border-color: rgb(129, 140, 248) !important;
+      background-color: rgba(79, 70, 229, 0.14) !important;
+      box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.2), inset 0 0 28px rgba(99, 102, 241, 0.12);
+    }
+
+    /* Reconnecting pill pulse */
+    @keyframes amber-glow {
+      0%, 100% {
+        box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.35);
+      }
+      50% {
+        box-shadow: 0 0 0 5px rgba(245, 158, 11, 0);
+      }
+    }
+    .status-reconnecting-pulse {
+      animation: amber-glow 1.6s ease-in-out infinite;
+    }
+
+    /* Toast slide-in animation */
+    @keyframes toast-in {
+      from {
+        opacity: 0;
+        transform: translateY(10px) scale(0.97);
+      }
+      to {
+        opacity: 1;
+        transform: translateY(0) scale(1);
+      }
+    }
+    .toast-enter {
+      animation: toast-in 0.2s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+    }
+
+    /* Progress bar smooth width transition */
+    .progress-fill {
+      transition: width 180ms cubic-bezier(0.25, 0.8, 0.25, 1);
+    }
+
+    /* Guarantee .hidden always wins over flex/grid utilities */
+    .hidden {
+      display: none !important;
+    }
+  </style>
+</head>
+<body class="text-slate-100 h-screen flex flex-col overflow-hidden select-none antialiased">
+
+  <!-- Top Header -->
+  <header class="shrink-0 border-b border-slate-800/80 bg-slate-950/75 backdrop-blur-md px-5 py-3 z-20">
+    <div class="max-w-6xl mx-auto flex items-center justify-between gap-3">
+      <!-- Brand -->
+      <div class="flex items-center gap-3 min-w-0">
+        <div class="w-9 h-9 rounded-xl bg-gradient-to-br from-indigo-500 to-indigo-600 shadow-lg shadow-indigo-500/20 flex items-center justify-center shrink-0 ring-1 ring-white/10">
+          <svg class="w-5 h-5 text-white" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z" />
+          </svg>
+        </div>
+        <div class="min-w-0">
+          <div class="flex items-center gap-2">
+            <h1 class="text-sm font-semibold tracking-tight text-white truncate">FastTransfer v2</h1>
+            <span class="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-medium bg-indigo-500/15 text-indigo-300 border border-indigo-500/25">LAN</span>
+          </div>
+          <p class="text-[11px] text-slate-400 truncate">High-Speed LAN Streaming &bull; <span class="text-slate-500">by TcalaNU</span></p>
+        </div>
+      </div>
+
+      <!-- Center: Segmented 2-Mode Toggle -->
+      <nav aria-label="Mode transfer" class="inline-flex items-center p-1 rounded-xl bg-slate-900/90 border border-slate-800/90 shadow-inner shrink-0">
+        <button
+          id="tab-send"
+          type="button"
+          class="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium transition-all duration-150 bg-indigo-600 text-white shadow-sm shadow-indigo-500/25"
+          aria-pressed="true"
+        >
+          <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M22 2L11 13" />
+            <path d="M22 2l-7 20-4-9-9-4 20-7z" />
+          </svg>
+          <span>Kirim</span>
+        </button>
+        <button
+          id="tab-receive"
+          type="button"
+          class="relative flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium transition-all duration-150 text-slate-400 hover:text-slate-200"
+          aria-pressed="false"
+        >
+          <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+            <polyline points="7 10 12 15 17 10" />
+            <line x1="12" y1="15" x2="12" y2="3" />
+          </svg>
+          <span>Terima</span>
+          <span
+            id="receive-badge"
+            class="hidden ml-0.5 inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-amber-500/20 text-amber-300 border border-amber-400/30"
+          >
+            <span class="relative flex h-1.5 w-1.5">
+              <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75"></span>
+              <span class="relative inline-flex rounded-full h-1.5 w-1.5 bg-amber-400"></span>
+            </span>
+            <span id="receive-badge-count">1</span>
+          </span>
+        </button>
+      </nav>
+
+      <!-- Right: Compact Local Device Pill -->
+      <div
+        id="local-device-pill"
+        class="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-900/90 border border-slate-800/90 max-w-[235px] sm:max-w-[280px] shrink-0"
+        title="Perangkat lokal aktif di jaringan LAN"
+      >
+        <span class="relative flex h-2 w-2 shrink-0">
+          <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-60"></span>
+          <span class="relative inline-flex rounded-full h-2 w-2 bg-emerald-400"></span>
+        </span>
+        <div class="flex items-center gap-1.5 text-[11px] min-w-0 truncate">
+          <span id="header-device-name" class="font-medium text-slate-200 truncate">Memuat...</span>
+          <span class="text-slate-600 shrink-0">&bull;</span>
+          <span id="header-device-addr" class="font-mono text-slate-400 truncate select-text">—</span>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- Main Workspace -->
+  <main class="flex-1 min-h-0 overflow-y-auto px-5 py-4">
+    <div class="max-w-6xl mx-auto h-full flex flex-col">
+
+      <!-- MODE KIRIM (SEND) -->
+      <section id="view-send" class="grid grid-cols-12 gap-4 flex-1 min-h-0">
+
+        <!-- Left Column: Drag-and-Drop Zone + File/Folder Queue -->
+        <div class="col-span-7 flex flex-col gap-3.5 min-h-0">
+          <!-- Native OS Drag-and-Drop Zone -->
+          <div
+            id="dropzone"
+            class="relative shrink-0 rounded-2xl border-2 border-dashed border-slate-700/80 bg-slate-900/60 hover:border-slate-600/90 transition-all duration-150 p-5 flex flex-col items-center justify-center text-center"
+          >
+            <div class="w-11 h-11 rounded-2xl bg-indigo-500/15 border border-indigo-500/25 flex items-center justify-center mb-2.5 text-indigo-400">
+              <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                <polyline points="17 8 12 3 7 8" />
+                <line x1="12" y1="3" x2="12" y2="15" />
+              </svg>
+            </div>
+            <p id="dropzone-title" class="text-sm font-medium text-slate-100">Tarik &amp; lepas file atau folder di sini</p>
+            <p id="dropzone-subtitle" class="text-xs text-slate-400 mt-1">Mendukung banyak file sekaligus dan struktur folder bertingkat</p>
+
+            <div class="mt-4 flex flex-wrap items-center justify-center gap-2">
+              <button
+                id="btn-pick-files"
+                type="button"
+                class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700/90 text-slate-100 border border-slate-700/80 transition-colors cursor-pointer"
+              >
+                <svg class="w-3.5 h-3.5 text-indigo-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                  <polyline points="14 2 14 8 20 8" />
+                </svg>
+                <span>Pilih File</span>
+              </button>
+              <button
+                id="btn-pick-folder"
+                type="button"
+                class="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700/90 text-slate-100 border border-slate-700/80 transition-colors cursor-pointer"
+              >
+                <svg class="w-3.5 h-3.5 text-amber-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+                </svg>
+                <span>Pilih Folder</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Antrean File / Folder -->
+          <div class="flex-1 min-h-[160px] rounded-2xl bg-slate-900/75 border border-slate-800/90 flex flex-col overflow-hidden">
+            <div class="shrink-0 px-4 py-2.5 border-b border-slate-800/80 flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2">
+                <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-300">Antrean File / Folder</h2>
+                <span id="queue-count-badge" class="px-2 py-0.5 rounded-full text-[11px] font-medium font-mono bg-slate-800 text-slate-300 border border-slate-700/70">0 item</span>
+              </div>
+              <button
+                id="btn-clear-queue"
+                type="button"
+                class="hidden text-xs font-medium text-rose-400 hover:text-rose-300 transition-colors px-2 py-1 rounded-md hover:bg-rose-500/10"
+              >
+                Hapus Semua
+              </button>
+            </div>
+
+            <div class="flex-1 min-h-0 overflow-y-auto p-2.5">
+              <div id="queue-empty" class="h-full min-h-[110px] flex flex-col items-center justify-center text-center px-4 py-6">
+                <svg class="w-7 h-7 text-slate-600 mb-2" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="3" y="3" width="18" height="18" rx="3" />
+                  <path d="M9 12h6" />
+                  <path d="M12 9v6" />
+                </svg>
+                <p class="text-xs text-slate-400">Belum ada file atau folder di antrean</p>
+                <p class="text-[11px] text-slate-500 mt-0.5">Seret item dari Explorer atau gunakan tombol di atas</p>
+              </div>
+              <ul id="queue-list" class="space-y-1.5 hidden"></ul>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right Column: Perangkat Penerima Aktif + Kirim Sekarang -->
+        <div class="col-span-5 flex flex-col min-h-0 rounded-2xl bg-slate-900/75 border border-slate-800/90 overflow-hidden">
+          <div class="shrink-0 px-4 py-3 border-b border-slate-800/80 flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2 min-w-0">
+              <svg class="w-4 h-4 text-emerald-400 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M5 12.55a11 11 0 0 1 14.08 0" />
+                <path d="M1.42 9a16 16 0 0 1 21.16 0" />
+                <path d="M8.53 16.11a6 6 0 0 1 6.95 0" />
+                <line x1="12" y1="20" x2="12.01" y2="20" />
+              </svg>
+              <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-300 truncate">Perangkat Penerima Aktif</h2>
+            </div>
+            <span id="peer-count-badge" class="px-2 py-0.5 rounded-full text-[11px] font-medium font-mono bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 shrink-0">0 online</span>
+          </div>
+
+          <div class="flex-1 min-h-0 overflow-y-auto p-3">
+            <!-- Empty Scanning Radar State -->
+            <div id="peer-empty" class="h-full min-h-[200px] flex flex-col items-center justify-center text-center px-4 py-6">
+              <div class="relative w-16 h-16 flex items-center justify-center mb-4">
+                <span class="radar-ring absolute inset-0 rounded-full border border-indigo-400/50"></span>
+                <span class="radar-ring-delayed absolute inset-0 rounded-full border border-indigo-400/40"></span>
+                <div class="relative w-10 h-10 rounded-full bg-indigo-500/15 border border-indigo-400/35 flex items-center justify-center text-indigo-300">
+                  <svg class="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="2" />
+                    <path d="M16.24 7.76a6 6 0 0 1 0 8.49m-8.48-.01a6 6 0 0 1 0-8.49" />
+                    <path d="M19.07 4.93a10 10 0 0 1 0 14.14m-14.14 0a10 10 0 0 1 0-14.14" />
+                  </svg>
+                </div>
+              </div>
+              <p class="text-xs font-medium text-slate-200">Memindai perangkat di jaringan LAN...</p>
+              <p class="text-[11px] text-slate-500 mt-1 max-w-[220px]">Pastikan FastTransfer v2 terbuka di perangkat penerima pada subnet yang sama.</p>
+            </div>
+
+            <!-- Live Peer Cards -->
+            <div id="peer-list" class="space-y-2 hidden"></div>
+          </div>
+
+          <!-- Send Action Footer -->
+          <div class="shrink-0 p-3.5 border-t border-slate-800/80 bg-slate-950/40 space-y-2">
+            <p id="send-summary-hint" class="text-[11px] text-slate-400 text-center truncate">
+              Tambahkan file dan pilih perangkat penerima
+            </p>
+            <button
+              id="btn-send-now"
+              type="button"
+              disabled
+              class="w-full py-2.5 px-4 rounded-xl text-xs font-semibold flex items-center justify-center gap-2 transition-all duration-150 bg-indigo-600 hover:bg-indigo-500 active:bg-indigo-700 text-white shadow-lg shadow-indigo-600/20 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-indigo-600 disabled:shadow-none"
+            >
+              <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M22 2L11 13" />
+                <path d="M22 2l-7 20-4-9-9-4 20-7z" />
+              </svg>
+              <span id="btn-send-now-label">Kirim Sekarang</span>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- MODE TERIMA (RECEIVE) -->
+      <section id="view-receive" class="hidden grid grid-cols-12 gap-4 flex-1 min-h-0">
+
+        <!-- Left Column: Local Device Info + Save Directory + Auto-Accept -->
+        <div class="col-span-5 flex flex-col gap-3.5 min-h-0 overflow-y-auto pr-0.5">
+          <!-- Info Perangkat Lokal -->
+          <div class="rounded-2xl bg-slate-900/75 border border-slate-800/90 p-4 space-y-3">
+            <div class="flex items-center justify-between gap-2">
+              <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-300">Info Perangkat Lokal</h2>
+              <span id="receive-listener-status" class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/25">
+                <span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+                Listener Aktif
+              </span>
+            </div>
+
+            <div class="space-y-2.5 text-xs">
+              <div class="flex items-center justify-between gap-2 py-1.5 border-b border-slate-800/70">
+                <span class="text-slate-400">Nama Perangkat</span>
+                <span id="receive-device-name" class="font-medium text-slate-100 truncate select-text">—</span>
+              </div>
+
+              <div class="flex items-center justify-between gap-2 py-1.5 border-b border-slate-800/70">
+                <span class="text-slate-400">IP Lokal</span>
+                <div class="flex items-center gap-1.5 min-w-0">
+                  <span id="receive-device-ip" class="font-mono text-slate-100 select-text">—</span>
+                  <button
+                    id="btn-copy-ip"
+                    type="button"
+                    class="p-1 rounded-md text-slate-400 hover:text-indigo-300 hover:bg-slate-800 transition-colors"
+                    title="Salin IP Lokal"
+                    aria-label="Salin IP Lokal"
+                  >
+                    <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+                      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+
+              <div class="flex items-center justify-between gap-2 py-1">
+                <span class="text-slate-400">TCP Port</span>
+                <span id="receive-device-port" class="font-mono text-indigo-300 select-text">—</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Folder Tujuan Simpan -->
+          <div class="rounded-2xl bg-slate-900/75 border border-slate-800/90 p-4 space-y-2.5">
+            <div class="flex items-center justify-between gap-2">
+              <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-300">Folder Tujuan Simpan</h2>
+              <button
+                id="btn-pick-receive-dir"
+                type="button"
+                class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700/80 transition-colors"
+              >
+                <svg class="w-3.5 h-3.5 text-amber-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+                </svg>
+                <span>Ubah Folder</span>
+              </button>
+            </div>
+            <div class="px-3 py-2 rounded-xl bg-slate-950/75 border border-slate-800/90 flex items-center gap-2 min-w-0">
+              <svg class="w-4 h-4 text-slate-500 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+              </svg>
+              <span id="receive-dir-path" class="text-xs font-mono text-slate-300 truncate select-text" title="">Memuat...</span>
+            </div>
+          </div>
+
+          <!-- Toggle Auto-Accept -->
+          <div class="rounded-2xl bg-slate-900/75 border border-slate-800/90 p-4 flex items-center justify-between gap-3">
+            <div class="min-w-0">
+              <div class="flex items-center gap-2">
+                <h2 class="text-xs font-semibold text-slate-200">Auto-Accept Transfer</h2>
+                <span id="toggle-auto-accept-label" class="text-[10px] font-medium px-1.5 py-0.5 rounded bg-slate-800 text-slate-400">Nonaktif</span>
+              </div>
+              <p class="text-[11px] text-slate-400 mt-1 leading-relaxed">
+                Terima otomatis permintaan masuk tanpa konfirmasi
+              </p>
+            </div>
+            <button
+              id="toggle-auto-accept"
+              type="button"
+              role="switch"
+              aria-checked="false"
+              aria-label="Toggle Auto-Accept Transfer"
+              class="relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent bg-slate-700 transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2 focus:ring-offset-slate-900"
+            >
+              <span
+                id="toggle-auto-accept-thumb"
+                class="pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out translate-x-0"
+              ></span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Right Column: Permintaan Transfer Masuk -->
+        <div class="col-span-7 flex flex-col min-h-0 rounded-2xl bg-slate-900/75 border border-slate-800/90 overflow-hidden">
+          <div class="shrink-0 px-4 py-3 border-b border-slate-800/80 flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <svg class="w-4 h-4 text-indigo-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="22 12 16 12 14 15 10 15 8 12 2 12" />
+                <path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" />
+              </svg>
+              <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-300">Permintaan Transfer Masuk</h2>
+            </div>
+            <span id="incoming-requests-count" class="px-2 py-0.5 rounded-full text-[11px] font-medium font-mono bg-slate-800 text-slate-300 border border-slate-700/70">0 menunggu</span>
+          </div>
+
+          <div class="flex-1 min-h-0 overflow-y-auto p-4">
+            <div id="incoming-requests-empty" class="h-full min-h-[220px] flex flex-col items-center justify-center text-center px-6">
+              <div class="w-12 h-12 rounded-2xl bg-slate-800/80 border border-slate-700/70 flex items-center justify-center text-slate-500 mb-3">
+                <svg class="w-6 h-6" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="7 10 12 15 17 10" />
+                  <line x1="12" y1="15" x2="12" y2="3" />
+                </svg>
+              </div>
+              <p class="text-xs font-medium text-slate-300">Siap menerima file dari jaringan LAN</p>
+              <p class="text-[11px] text-slate-500 mt-1 max-w-xs">
+                Permintaan transfer yang masuk dari perangkat lain akan muncul di sini untuk Anda konfirmasi.
+              </p>
+            </div>
+            <div id="incoming-requests-list" class="space-y-3 hidden"></div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <!-- Panel Transfer Aktif (Persistent across both tabs whenever transfers exist) -->
+  <section
+    id="transfer-panel"
+    class="hidden shrink-0 border-t border-slate-800/90 bg-slate-950/90 backdrop-blur-md px-5 py-3 z-10"
+  >
+    <div class="max-w-6xl mx-auto">
+      <div class="flex items-center justify-between gap-2 mb-2.5">
+        <div class="flex items-center gap-2">
+          <svg class="w-4 h-4 text-indigo-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="17 1 21 5 17 9" />
+            <path d="M3 11V9a4 4 0 0 1 4-4h14" />
+            <polyline points="7 23 3 19 7 15" />
+            <path d="M21 13v2a4 4 0 0 1-4 4H3" />
+          </svg>
+          <h2 class="text-xs font-semibold uppercase tracking-wider text-slate-300">Transfer Aktif &amp; Riwayat</h2>
+          <span id="transfer-active-count" class="px-2 py-0.5 rounded-full text-[11px] font-mono bg-indigo-500/15 text-indigo-300 border border-indigo-500/25">0</span>
+        </div>
+        <button
+          id="btn-clear-finished"
+          type="button"
+          class="hidden text-[11px] font-medium text-slate-400 hover:text-slate-200 px-2 py-1 rounded-md hover:bg-slate-800/80 transition-colors"
+        >
+          Bersihkan Selesai
+        </button>
+      </div>
+      <div id="transfer-list" class="space-y-2 max-h-52 overflow-y-auto pr-1"></div>
+    </div>
+  </section>
+
+  <!-- Modal Overlay for Incoming Transfer Request (when user is on Send tab) -->
+  <div
+    id="incoming-modal"
+    class="hidden fixed inset-0 z-40 flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-sm"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="incoming-modal-title"
+  >
+    <div class="w-full max-w-md rounded-2xl bg-slate-900 border border-slate-700/90 shadow-2xl shadow-black/60 overflow-hidden">
+      <div class="px-5 py-3.5 border-b border-slate-800 flex items-center justify-between gap-2 bg-slate-900/95">
+        <div class="flex items-center gap-2.5">
+          <div class="w-8 h-8 rounded-xl bg-amber-500/15 border border-amber-400/30 flex items-center justify-center text-amber-400">
+            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="7 10 12 15 17 10" />
+              <line x1="12" y1="15" x2="12" y2="3" />
+            </svg>
+          </div>
+          <div>
+            <h3 id="incoming-modal-title" class="text-sm font-semibold text-white">Permintaan Transfer Masuk</h3>
+            <p class="text-[11px] text-slate-400">Konfirmasi untuk mulai menerima file</p>
+          </div>
+        </div>
+        <button
+          id="btn-modal-go-receive"
+          type="button"
+          class="text-[11px] font-medium text-indigo-400 hover:text-indigo-300 px-2 py-1 rounded-md hover:bg-indigo-500/10 transition-colors"
+        >
+          Tab Terima
+        </button>
+      </div>
+      <div id="incoming-modal-content" class="p-5"></div>
+    </div>
+  </div>
+
+  <!-- Toast Notification Stack -->
+  <div
+    id="toast-container"
+    class="fixed bottom-4 right-4 z-50 flex flex-col gap-2 pointer-events-none max-w-sm w-full"
+    aria-live="polite"
+  ></div>
+
+  <script type="module" src="main.js"></script>
+</body>
+</html>
