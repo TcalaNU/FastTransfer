@@ -1,0 +1,22 @@
+# Node / Frontend
+node_modules/
+dist/
+*.log
+
+# Rust / Tauri build artifacts
+src-tauri/target/
+src-tauri/gen/
+
+# Installer & Binary (jangan pernah push .exe langsung ke repo, pakai tab Releases)
+*.exe
+*.msi
+*.zip
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Generated icon source
+app-icon.png
