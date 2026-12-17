@@ -4,7 +4,7 @@ version = "0.2.0"
 description = "Zero-config high-speed LAN & Wi-Fi file transfer desktop app"
 authors = ["TcalaNU <https://github.com/TcalaNU>"]
 license = "MIT"
-repository = "https://github.com/TcalaNU/fast-lan-transfer-v2"
+repository = "https://github.com/TcalaNU/FastTransfer"
 edition = "2021"
 
 [lib]

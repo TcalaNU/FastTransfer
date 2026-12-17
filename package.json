@@ -4,10 +4,10 @@
   "description": "Zero-config high-speed LAN & Wi-Fi file transfer desktop app",
   "author": "TcalaNU <https://github.com/TcalaNU>",
   "license": "MIT",
-  "homepage": "https://github.com/TcalaNU/fast-lan-transfer-v2",
+  "homepage": "https://github.com/TcalaNU/FastTransfer",
   "repository": {
     "type": "git",
-    "url": "https://github.com/TcalaNU/fast-lan-transfer-v2.git"
+    "url": "https://github.com/TcalaNU/FastTransfer.git"
   },
   "scripts": {
     "tauri": "tauri",
