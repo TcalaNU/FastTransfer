@@ -11,7 +11,9 @@
   },
   "scripts": {
     "tauri": "tauri",
-    "icons": "node scripts/make-icon.mjs && tauri icon app-icon.png"
+    "icons": "node scripts/make-icon.mjs && tauri icon app-icon.png",
+    "test": "cd src-tauri && cargo test",
+    "lint": "cd src-tauri && cargo clippy --all-targets"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.2.0"

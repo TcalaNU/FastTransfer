@@ -269,6 +269,10 @@
                 <span id="receive-device-port" class="font-mono text-indigo-300 select-text">—</span>
               </div>
             </div>
+
+            <div class="rounded-xl bg-slate-950/65 border border-slate-800/80 px-3 py-2 text-[11px] text-slate-400 leading-relaxed">
+              <strong class="text-slate-300 font-medium">Tips Jaringan Windows:</strong> Jika perangkat tidak saling terlihat di Wi-Fi rumah/kantor, pastikan profil jaringan Windows disetel ke <span class="text-indigo-300 font-medium">Private</span> (bukan <span class="text-amber-300">Public</span>).
+            </div>
           </div>
 
           <!-- Folder Tujuan Simpan -->
@@ -416,6 +420,40 @@
         </button>
       </div>
       <div id="incoming-modal-content" class="p-5"></div>
+    </div>
+  </div>
+
+  <!-- Exit Confirmation Modal when active transfers are running -->
+  <div
+    id="exit-confirm-modal"
+    class="hidden fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-sm"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="exit-confirm-title"
+  >
+    <div class="w-full max-w-sm rounded-2xl bg-slate-900 border border-slate-700/90 shadow-2xl shadow-black/60 p-5 space-y-4">
+      <div class="space-y-1.5">
+        <h3 id="exit-confirm-title" class="text-sm font-semibold text-white">Transfer Masih Berjalan</h3>
+        <p class="text-xs text-slate-400 leading-relaxed">
+          Menutup aplikasi sekarang akan membatalkan transfer yang sedang aktif. Yakin ingin keluar?
+        </p>
+      </div>
+      <div class="flex items-center justify-end gap-2 pt-1">
+        <button
+          id="btn-exit-cancel"
+          type="button"
+          class="px-3.5 py-2 rounded-xl text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 transition-colors"
+        >
+          Lanjutkan Transfer
+        </button>
+        <button
+          id="btn-exit-confirm"
+          type="button"
+          class="px-3.5 py-2 rounded-xl text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-white transition-colors"
+        >
+          Batalkan &amp; Keluar
+        </button>
+      </div>
     </div>
   </div>
 

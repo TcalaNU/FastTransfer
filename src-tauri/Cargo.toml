@@ -9,7 +9,7 @@ edition = "2021"
 
 [lib]
 name = "fast_transfer_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -19,12 +19,29 @@ tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["full"] }
-socket2 = { version = "0.5", features = ["all"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "fs", "io-util", "sync", "time", "macros"] }
+socket2 = "0.6"
 blake3 = "1"
 mdns-sd = "0.11"
 uuid = { version = "1", features = ["v4"] }
 thiserror = "2"
 hostname = "0.4"
 local-ip-address = "0.6"
+if-addrs = "0.13"
 walkdir = "2"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+rcgen = { version = "0.13", default-features = false, features = ["ring"] }
+ring = "0.17"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_Networking_WinSock",
+] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

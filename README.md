@@ -8,14 +8,15 @@ Dibuat dengan backend **Rust + Tokio** dan UI ringan **Tauri v2**, fokus ke thro
 
 ## Fitur Utama
 
-- **Auto-Discovery LAN (Zero-Config):** Otomatis mendeteksi perangkat lain di subnet yang sama lewat mDNS (`_fasttransfer._tcp.local.`) dengan fallback UDP Broadcast (`45888`) kalau router memblokir multicast.
-- **High-Throughput Streaming:** TCP socket di-tuning via `socket2` (`TCP_NODELAY`, OS send/recv buffer hingga 4 MB) dan streaming chunk 512 KB langsung dari/ke disk menggunakan offset `u64` — file tidak pernah dimuat penuh ke RAM.
-- **Anti-Korup & Integritas BLAKE3:** Penerima menulis dulu ke `<file>.part` + `<file>.part.meta` dan menghitung hash BLAKE3 secara *on-the-fly*. File baru di-rename ke nama asli kalau hash cocok 100%.
+- **Auto-Discovery LAN (Zero-Config):** Otomatis mendeteksi perangkat lain di subnet yang sama lewat mDNS (`_fasttransfer._tcp.local.`) dan multi-NIC UDP Broadcast (`45888`) bertanda tangan Ed25519.
+- **Terenkripsi End-to-End (Mutual TLS 1.3):** Koneksi TCP antar-perangkat dilindungi TLS 1.3 (AES-GCM / ChaCha20 via `ring`) dengan Ed25519 identity pinning tanpa konfigurasi sertifikat manual.
+- **High-Throughput Streaming:** TCP socket di-tuning (`TCP_NODELAY`, OS buffer 4 MB, keepalive) dan streaming chunk 512 KB menggunakan offset `u64` — file tidak pernah dimuat penuh ke RAM.
+- **Anti-Korup & Integritas BLAKE3 Block-Root:** Penerima menulis di folder staging terisolasi (`.ft-tmp/`) dan memverifikasi 2-level BLAKE3 Block-Root (blok 16 MiB). File dipindahkan atomik (`MoveFileExW`) ke nama asli hanya jika integritas 100% valid.
 - **Pause, Resume & Disconnect Recovery:**
-  - *Soft Pause* menjeda transfer tanpa memutus koneksi TCP.
-  - *Hard Resume* tetap menyimpan file `.part` jika jaringan putus sementara, mencoba reconnect otomatis (*exponential backoff*), memotong ke batas chunk valid terakhir, memverifikasi ulang hash prefix, lalu lanjut dari offset tersebut.
-- **Native Drag-and-Drop:** Mendukung file tunggal, multi-file, dan folder bersarang dengan menjaga struktur path relatif.
-- **Windows NSIS Installer:** Otomatis mendaftarkan aturan Windows Defender Firewall secara idempotent (aman untuk upgrade langsung tanpa uninstall).
+  - *Soft Pause* menjeda transfer dua arah sambil menjaga koneksi tetap hidup (`Heartbeat`).
+  - *Hard Resume* menyimpan checkpoint terotentikasi di AppData lokal dan memverifikasi blok ekor `O(1)` tanpa membaca ulang seluruh file multi-GB dari awal.
+- **Native Drag-and-Drop:** Mendukung file tunggal, multi-file, folder bersarang (termasuk sub-folder kosong) dengan struktur path relatif.
+- **Windows NSIS Installer:** Otomatis mendaftarkan aturan Windows Defender Firewall (`FastTransfer.exe`, profil `Domain`/`Private`) secara idempotent untuk upgrade langsung tanpa uninstall.
 
 ---
 
@@ -33,7 +34,11 @@ npm run icons
 # 3. Jalankan mode development
 npm run tauri dev
 
-# 4. Build installer Windows (NSIS)
+# 5. Jalankan unit & integration tests + Clippy lint
+npm test
+npm run lint
+
+# 6. Build installer Windows (NSIS)
 npm run tauri build
 ```
 
@@ -44,13 +49,17 @@ Hasil installer NSIS akan tersedia di `src-tauri/target/release/bundle/nsis/`.
 ## Struktur Singkat
 
 ```text
-├── src/                      # Frontend UI (HTML + Tailwind + Vanilla JS)
+├── src/                      # Frontend UI (HTML + offline CSS + native ES Modules)
+│   └── js/                   # Modular state, transfer renderer, formatter & UI controller
 ├── src-tauri/
 │   ├── src/
-│   │   ├── discovery.rs      # mDNS + UDP Broadcast peer discovery & TTL reaper
-│   │   ├── protocol.rs       # Binary framing protocol (FTV2) & path sanitizer
-│   │   ├── transfer.rs       # TCP streaming engine, BLAKE3 verify, pause/resume
-│   │   ├── lib.rs            # Tauri v2 state, IPC commands & event bridge
+│   │   ├── crypto.rs         # Ed25519 identity, Mutual TLS 1.3 (ring) & BLAKE3 Block-Root
+│   │   ├── session_store.rs  # Private session store terotentikasi (blake3::keyed_hash)
+│   │   ├── discovery.rs      # Multi-NIC mDNS + signed UDP beacon & peer reaper
+│   │   ├── protocol.rs       # Binary framing protocol (FTV3) & path/name sanitizer
+│   │   ├── transfer.rs       # TransferManager, kontrol sesi & reaper
+│   │   ├── transfer/         # fs_ops, sender, receiver & loopback TLS integration tests
+│   │   ├── lib.rs            # Tauri v2 state, allowlist IPC commands & event bridge
 │   │   └── main.rs           # Desktop entry point
 │   └── windows/hooks.nsh     # NSIS Windows Defender Firewall hooks
 └── scripts/make-icon.mjs     # Generator PNG ikon lokal (zero-dependency)
@@ -60,10 +69,10 @@ Hasil installer NSIS akan tersedia di `src-tauri/target/release/bundle/nsis/`.
 
 ## Keamanan & Batasan Jaringan
 
-- **Dirancang untuk LAN Privat:** Transfer berjalan langsung lewat TCP tanpa enkripsi TLS demi menjaga kecepatan maksimal Gigabit LAN. Gunakan aplikasi ini di jaringan rumah/kantor yang tepercaya, dan **jangan aktifkan Auto-Accept saat terhubung ke Wi-Fi publik**.
-- **Anti-Path Traversal & Non-Overwrite:** Setiap path file disanitasi (menolak `..`, path absolut, drive letter/NTFS ADS, nama device reserved Windows, dan ekstensi `.part`/`.part.meta`). File dengan nama yang sudah ada di folder tujuan tidak akan ditimpa, melainkan disimpan otomatis sebagai `nama (1).ext`.
-- **Verifikasi Manifest & Integritas:** Penerima hanya menerima file yang tercantum di manifest `Offer` yang disetujui user dan memverifikasi hash BLAKE3 100% sebelum memfinalisasi file.
-- **100% Offline UI:** Frontend menggunakan stylesheet lokal (`src/styles.css`) tanpa memuat skrip CDN eksternal.
+- **Mutual TLS 1.3 & Autentikasi Peer:** Setiap sesi transfer memakai TLS 1.3 dengan verifikasi kunci publik Ed25519 peer dan resume token CSPRNG. Tetap gunakan aplikasi di jaringan tepercaya, dan **jangan aktifkan Auto-Accept saat terhubung ke Wi-Fi publik**.
+- **Anti-Path Traversal, Symlink & Non-Overwrite:** Setiap path disanitasi ketat (menolak `..`, path absolut, drive/NTFS ADS, reserved names Windows, karakter BiDi, dan staging `.ft-tmp`). Symlink/reparse point pada tujuan ditolak, dan file yang sudah ada tidak ditimpa (`nama (1).ext`).
+- **Verifikasi Manifest & Integritas:** Penerima hanya menerima file dari manifest `Offer` yang disetujui user dan memverifikasi BLAKE3 Block-Root sebelum memindahkan file dari staging.
+- **100% Offline UI & Strict CSP:** Frontend memakai stylesheet dan ES Modules lokal (`src/styles.css`, `src/js/*.js`) dengan Content Security Policy ketat tanpa remote CDN.
 
 ---
 

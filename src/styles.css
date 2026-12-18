@@ -138,6 +138,7 @@ svg {
 .items-start { align-items: flex-start; }
 .items-center { align-items: center; }
 .justify-center { justify-content: center; }
+.justify-end { justify-content: flex-end; }
 .justify-between { justify-content: space-between; }
 
 .fixed { position: fixed; }
@@ -362,6 +363,7 @@ svg {
 .bg-rose-400 { background-color: #fb7185; }
 .bg-rose-500 { background-color: #f43f5e; }
 .bg-rose-500\/15 { background-color: rgba(244, 63, 94, 0.15); }
+.bg-rose-600 { background-color: #e11d48; }
 
 .bg-gradient-to-br { background-image: linear-gradient(to bottom right, var(--grad-from, #6366f1), var(--grad-to, #4f46e5)); }
 .bg-gradient-to-r { background-image: linear-gradient(to right, var(--grad-from, #6366f1), var(--grad-to, #818cf8)); }
@@ -393,11 +395,13 @@ svg {
 .border-indigo-400\/50 { border-color: rgba(129, 140, 248, 0.5); }
 .border-indigo-500\/25 { border-color: rgba(99, 102, 241, 0.25); }
 .border-indigo-500\/30 { border-color: rgba(99, 102, 241, 0.3); }
+.border-indigo-500\/35 { border-color: rgba(99, 102, 241, 0.35); }
 .border-indigo-500\/80 { border-color: rgba(99, 102, 241, 0.8); }
 
 .border-emerald-500\/20 { border-color: rgba(16, 185, 129, 0.2); }
 .border-emerald-500\/25 { border-color: rgba(16, 185, 129, 0.25); }
 .border-emerald-500\/30 { border-color: rgba(16, 185, 129, 0.3); }
+.border-emerald-500\/35 { border-color: rgba(16, 185, 129, 0.35); }
 
 .border-amber-400\/30 { border-color: rgba(251, 191, 36, 0.3); }
 .border-amber-400\/45 { border-color: rgba(251, 191, 36, 0.45); }
@@ -450,6 +454,7 @@ svg {
 .pointer-events-none { pointer-events: none; }
 .pointer-events-auto { pointer-events: auto; }
 .cursor-pointer { cursor: pointer; }
+.cursor-not-allowed { cursor: not-allowed; }
 
 /* Transforms & transitions */
 .transform { transform: translateX(var(--tx, 0)) rotate(var(--rot, 0deg)); }
@@ -480,6 +485,7 @@ svg {
 .hover\:bg-indigo-500:hover { background-color: #6366f1; }
 .hover\:bg-indigo-500\/10:hover { background-color: rgba(99, 102, 241, 0.1); }
 .hover\:bg-emerald-500:hover { background-color: #10b981; }
+.hover\:bg-rose-500:hover { background-color: #f43f5e; }
 .hover\:bg-rose-500\/10:hover { background-color: rgba(244, 63, 94, 0.1); }
 .hover\:bg-rose-500\/20:hover { background-color: rgba(244, 63, 94, 0.2); }
 
@@ -492,7 +498,15 @@ svg {
 .active\:bg-emerald-700:active { background-color: #047857; }
 
 .focus\:outline-none:focus { outline: 2px solid transparent; outline-offset: 2px; }
-.focus\:ring-2:focus { box-shadow: 0 0 0 2px #0f172a, 0 0 0 4px #6366f1; }
+.focus\:ring-2:focus { box-shadow: 0 0 0 2px var(--ring-offset-color, #0f172a), 0 0 0 4px var(--ring-color, #6366f1); }
+.focus\:ring-indigo-500:focus { --ring-color: #6366f1; }
+.focus\:ring-offset-2:focus { outline-offset: 2px; }
+.focus\:ring-offset-slate-900:focus { --ring-offset-color: #0f172a; }
+button:focus-visible,
+[role="switch"]:focus-visible {
+  outline: 2px solid #818cf8;
+  outline-offset: 2px;
+}
 
 .disabled\:opacity-40:disabled { opacity: 0.4; }
 .disabled\:opacity-50:disabled { opacity: 0.5; }
