@@ -1,84 +1,116 @@
 # FastTransfer v2
 
-Aplikasi desktop Windows untuk kirim-terima file dan folder lewat jaringan lokal (LAN Gigabit / Wi-Fi) secara langsung tanpa setup IP manual, SMB sharing, atau ribet konfigurasi firewall.
+**Stop uploading 40 GB folders to the cloud just to move them across the room.**
 
-Dibuat dengan backend **Rust + Tokio** dan UI ringan **Tauri v2**, fokus ke throughput maksimal dan pemakaian RAM yang tetap kecil meskipun kirim file puluhan hingga ratusan GB.
+FastTransfer v2 is a lightweight Windows desktop app built with **Rust + Tokio + Tauri v2** that blasts massive files and nested folders straight across your Wi-Fi or Gigabit LAN—and directly to or from your phone via offline QR + browser. Zero cloud caps, zero USB cables, zero IP hunting, tiny RAM footprint, 100% free and MIT open-source.
 
----
-
-## Fitur Utama
-
-- **Auto-Discovery LAN (Zero-Config):** Otomatis mendeteksi perangkat lain di subnet yang sama lewat mDNS (`_fasttransfer._tcp.local.`) dan multi-NIC UDP Broadcast (`45888`) bertanda tangan Ed25519.
-- **Terenkripsi End-to-End (Mutual TLS 1.3):** Koneksi TCP antar-perangkat dilindungi TLS 1.3 (AES-GCM / ChaCha20 via `ring`) dengan Ed25519 identity pinning tanpa konfigurasi sertifikat manual.
-- **High-Throughput Streaming:** TCP socket di-tuning (`TCP_NODELAY`, OS buffer 4 MB, keepalive) dan streaming chunk 512 KB menggunakan offset `u64` — file tidak pernah dimuat penuh ke RAM.
-- **Anti-Korup & Integritas BLAKE3 Block-Root:** Penerima menulis di folder staging terisolasi (`.ft-tmp/`) dan memverifikasi 2-level BLAKE3 Block-Root (blok 16 MiB). File dipindahkan atomik (`MoveFileExW`) ke nama asli hanya jika integritas 100% valid.
-- **Pause, Resume & Disconnect Recovery:**
-  - *Soft Pause* menjeda transfer dua arah sambil menjaga koneksi tetap hidup (`Heartbeat`).
-  - *Hard Resume* menyimpan checkpoint terotentikasi di AppData lokal dan memverifikasi blok ekor `O(1)` tanpa membaca ulang seluruh file multi-GB dari awal.
-- **Startup Mode Picker & Native Drag-and-Drop:** Halaman awal memungkinkan pilihan langsung mode **Kirim File** atau **Terima File** (dapat diganti kapan saja lewat tab header). Mendukung file tunggal, multi-file, folder bersarang (termasuk sub-folder kosong) dengan struktur path relatif.
-- **Mode HP (Browser & QR Code):** Kirim dan terima file langsung lewat browser Android/iOS dengan scan QR Code offline tanpa install APK di HP, dilengkapi persetujuan 1 klik di PC, streaming tanpa membebani RAM, dan unduhan langsung per file.
-- **Windows NSIS Installer:** Otomatis mendaftarkan aturan Windows Defender Firewall (`FastTransfer.exe`, profil `Domain`/`Private`) secara idempotent untuk upgrade langsung tanpa uninstall.
+> **[Download FastTransfer v0.2.4 for Windows (`FastTransfer_0.2.4_x64-setup.exe` — 2.53 MiB)](https://github.com/TcalaNU/FastTransfer/releases/tag/v0.2.4)**
+>
+> One-click NSIS installer • Auto-configures Windows Defender Firewall (`Domain`/`Private`) • Clean in-place upgrades
 
 ---
 
-## Cara Build & Menjalankan
+## Why Ditch the Workarounds?
 
-Pastikan sudah terpasang **Rust (MSVC toolchain)** dan **Node.js (v18+)**.
+- **Cloud drives & chat apps:** Waiting hours to upload 30 GB to the internet just to download it three feet away—or hitting 2 GB file caps and compressed media.
+- **USB cables & flaky MTP:** Hunting for the right cable, watching Windows Explorer freeze mid-copy on 10,000 tiny files, or restarting from scratch when it disconnects.
+- **Windows SMB & manual IP sharing:** Typing `\\192.168.x.x`, wrestling with network credentials, and debugging cryptic share permissions.
+- **Sketchy mobile transfer apps:** Ad-filled APKs, mandatory account logins, and bloated background services on your phone just to pull a video off your PC.
+
+FastTransfer skips the middlemen and turns your local network into an instant, direct pipe.
+
+---
+
+## Built Different — Features That Actually Work
+
+- **Phone Mode (Browser + Offline QR Code):** Spin up a local portal on your PC, scan the offline QR code with any Android or iPhone camera, and approve the device in **1 click on your PC**. Stream files directly in your phone's browser with per-file HTTP `Range` downloads—no giant `.zip` waits and zero APK or App Store installs. Phone uploads default to manual batch approval, with an optional 1-click **Auto-Accept** toggle when you're on trusted home Wi-Fi.
+- **Startup Mode Picker & Native Drag-and-Drop:** Launch straight into **Send Files**, **Receive Files**, or **Phone Mode** (and switch tabs anytime from the header). Drop single files, multi-file queues, or deeply nested folders—empty subfolders inside non-empty folders preserve their exact directory structure, while empty-folder-only transfers are rejected safely.
+- **Zero-Config LAN Discovery:** Signed mDNS (`_fasttransfer._tcp.local.`) paired with multi-NIC UDP broadcasts (`45888`) means two Windows PCs on the same network find each other automatically.
+- **Massive-File Streaming (Flat RAM):** Streams in `512 KB` chunks using `u64` offsets over tuned TCP sockets (`TCP_NODELAY`, `4 MB` OS buffers, TCP keepalive). Whether you're moving a 4 GB ISO or a 100+ GB project folder, memory stays flat.
+- **Pause & `O(1)` Hard Resume:** Need to step away or switch rooms? Use bidirectional *Soft Pause* with `Heartbeat` keepalives, or let *Hard Resume* recover from a drop using authenticated local checkpoints (`blake3::keyed_hash`) and `O(1)` tail-block verification—so a Wi-Fi hiccup at 87% picks right back up without re-hashing gigabytes from zero.
+- **Anti-Corruption & Non-Overwriting:** Incoming files land in an isolated `.ft-tmp/` staging directory, get verified against a 2-level **BLAKE3 Block-Root** (`16 MiB` blocks), and finalize atomically via `MoveFileExW`. Existing files are never silently overwritten—collisions safely rename to `file (1).ext`.
+- **Mutual TLS 1.3 by Default:** All PC-to-PC transfers run over Mutual TLS 1.3 (AES-GCM / ChaCha20 via `ring`) with automatic Ed25519 identity pinning—no manual cert setup required.
+- **1-Click Windows NSIS Installer:** `FastTransfer_0.2.4_x64-setup.exe` registers idempotent Windows Defender Firewall rules for `FastTransfer.exe` (scoped strictly to `Domain`/`Private` profiles and `localsubnet` for TCP transfers/Phone Mode plus UDP `45888` & `5353`) and upgrades cleanly in-place without uninstalling first.
+
+---
+
+## Quick Network Tip
+
+On Windows, make sure your Wi-Fi or Ethernet network profile is set to **Private** (not **Public**). Windows blocks inbound local discovery and Phone Mode connections by default on Public profiles.
+
+> **Settings → Network & internet → Wi-Fi (or Ethernet) → Network profile type → Private**
+
+---
+
+## Build From Source
+
+Make sure **Rust (MSVC toolchain)** and **Node.js (v18+)** are installed.
 
 ```powershell
-# 1. Install dependencies
+# 1. Install Node dependencies
 npm install
 
-# 2. Generate ikon Tauri (jika folder src-tauri/icons belum ada)
+# 2. Generate Tauri icons (if src-tauri/icons is not already populated)
 npm run icons
 
-# 3. Jalankan mode development
+# 3. Run in development mode
 npm run tauri dev
 
-# 4. Jalankan unit & integration tests + Clippy lint
+# 4. Run unit & loopback integration tests + Clippy lint
 npm test
 npm run lint
 
-# 5. Build installer Windows (NSIS)
+# 5. Build the Windows NSIS installer
 npm run tauri build
 ```
 
-Hasil installer NSIS (`FastTransfer_0.2.4_x64-setup.exe`) akan tersedia di `src-tauri/target/release/bundle/nsis/`.
+The compiled installer will be generated at:
+`src-tauri/target/release/bundle/nsis/FastTransfer_0.2.4_x64-setup.exe`
 
 ---
 
-## Struktur Singkat
+## Under the Hood (Project Structure)
 
 ```text
-├── src/                      # Frontend UI (HTML + offline CSS + native ES Modules)
+├── src/                      # 100% offline UI (HTML + local CSS + native ES Modules)
 │   └── js/                   # Modular state, transfer renderer, formatter & UI controller
 ├── src-tauri/
 │   ├── src/
 │   │   ├── crypto.rs         # Ed25519 identity, Mutual TLS 1.3 (ring) & BLAKE3 Block-Root
-│   │   ├── session_store.rs  # Private session store terotentikasi (blake3::keyed_hash)
+│   │   ├── session_store.rs  # Authenticated local session checkpoints (blake3::keyed_hash)
 │   │   ├── discovery.rs      # Multi-NIC mDNS + signed UDP beacon & peer reaper
 │   │   ├── protocol.rs       # Binary framing protocol (FTV3) & path/name sanitizer
-│   │   ├── transfer.rs       # TransferManager, kontrol sesi & reaper
-│   │   ├── transfer/         # fs_ops, sender, receiver & loopback TLS integration tests
+│   │   ├── transfer.rs       # TransferManager, session control & reaper
+│   │   ├── transfer/
+│   │   │   ├── fs_ops.rs     # Isolated .ft-tmp/ staging, \\?\ long-path & MoveFileExW
+│   │   │   ├── sender.rs     # 512 KB streaming sender & O(1) resume responder
+│   │   │   ├── receiver.rs   # Manifest enforcement, BLAKE3 verification & resume
+│   │   │   ├── mobile.rs     # Embedded HTTP/1.1 Phone Mode portal & Range streaming
+│   │   │   └── tests.rs      # Loopback TLS 1.3 & end-to-end integration tests
+│   │   ├── mobile_portal.html# Self-contained mobile browser UI served over LAN
 │   │   ├── lib.rs            # Tauri v2 state, allowlist IPC commands & event bridge
 │   │   └── main.rs           # Desktop entry point
-│   └── windows/hooks.nsh     # NSIS Windows Defender Firewall hooks
-└── scripts/make-icon.mjs     # Generator PNG ikon lokal (zero-dependency)
+│   └── windows/hooks.nsh     # Idempotent NSIS Windows Defender Firewall hooks
+└── scripts/make-icon.mjs     # Zero-dependency 1024x1024 RGBA PNG icon generator
 ```
 
 ---
 
-## Keamanan & Batasan Jaringan
+## Security & Trust Model
 
-- **Mutual TLS 1.3 & Autentikasi Peer:** Setiap sesi transfer memakai TLS 1.3 dengan verifikasi kunci publik Ed25519 peer dan resume token CSPRNG. Tetap gunakan aplikasi di jaringan tepercaya, dan **jangan aktifkan Auto-Accept saat terhubung ke Wi-Fi publik**.
-- **Anti-Path Traversal, Symlink & Non-Overwrite:** Setiap path disanitasi ketat (menolak `..`, path absolut, drive/NTFS ADS, reserved names Windows, karakter BiDi, dan staging `.ft-tmp`). Symlink/reparse point pada tujuan ditolak, dan file yang sudah ada tidak ditimpa (`nama (1).ext`).
-- **Verifikasi Manifest & Integritas:** Penerima hanya menerima file dari manifest `Offer` yang disetujui user dan memverifikasi BLAKE3 Block-Root sebelum memindahkan file dari staging.
-- **100% Offline UI & Strict CSP:** Frontend memakai stylesheet dan ES Modules lokal (`src/styles.css`, `src/js/*.js`) dengan Content Security Policy ketat tanpa remote CDN.
+- **PC-to-PC (Mutual TLS 1.3 + Ed25519 Pinning):** Every PC-to-PC transfer runs over Mutual TLS 1.3 with peer Ed25519 public-key verification, signed discovery beacons, CSPRNG resume tokens, and manifest-locked transfers verified with BLAKE3 Block-Root before leaving staging.
+- **Phone Mode (Hardened LAN HTTP):** Because mobile browsers can't trust self-signed certs without friction, Phone Mode serves over local LAN HTTP (`45890`) with layered guards: a 128-bit `#t=` URL-fragment token (never sent in `Referer` or server logs), `HttpOnly; SameSite=Strict` session cookies, `X-FT-CSRF` headers, strict `Host` & `Origin` validation against DNS rebinding/CSRF, auth rate-limit lockouts, LAN subnet IP filtering, and mandatory 1-click PC approval per phone. Use it on trusted local networks only—and **never enable Auto-Accept on public Wi-Fi**.
+- **Path, Symlink & Overwrite Safety:** Relative paths are strictly sanitized (blocking `..`, absolute paths, drive letters/NTFS ADS, Windows reserved names, BiDi overrides, and `.ft-tmp`). Destination symlinks/reparse points are rejected, and existing files are auto-renamed (`file (1).ext`) instead of overwritten.
+- **100% Offline CSP UI:** The desktop interface loads zero remote scripts, fonts, or CDNs—everything ships locally under a strict Content Security Policy (`script-src 'self'`).
 
 ---
 
-## Credits
+## Credits & License
 
-Created and maintained by **[TcalaNU](https://github.com/TcalaNU)**.
+Built and maintained by **[TcalaNU](https://github.com/TcalaNU)**.
 
 Licensed under the [MIT License](LICENSE).
+
+---
+
+**Ready to stop waiting on cloud uploads?** **[Grab FastTransfer v0.2.4 for Windows](https://github.com/TcalaNU/FastTransfer/releases/tag/v0.2.4)** and move your next multi-GB folder at full LAN speed.
