@@ -12,7 +12,7 @@ import {
   normalizedDirection,
   transferKey,
 } from "./format.js";
-import { dom, MAX_TRANSFER_HISTORY, safeInvoke, state } from "./state.js";
+import { addBoundedTombstone, dom, MAX_TRANSFER_HISTORY, safeInvoke, state } from "./state.js";
 
 const cardRefsCache = new WeakMap();
 
@@ -94,12 +94,28 @@ export function upsertTransfer(payload, { immediate = false } = {}) {
   const sid = payload.session_id;
   const dir = normalizedDirection(payload.direction);
   const key = transferKey(sid, dir);
+  if (state.dismissedTransferKeys.has(key)) {
+    return;
+  }
+
   const prev = state.transfers.get(key) || {};
   const prevStatus = prev.status ? normalizeStatus(prev.status) : null;
   const nextStatus = normalizeStatus(payload.status ?? prev.status ?? "pending");
 
+  if (prevStatus === "completed" && nextStatus !== "completed") {
+    return;
+  }
+  if (
+    (prevStatus === "cancelled" || state.cancelledTransferKeys.has(key)) &&
+    nextStatus !== "cancelled"
+  ) {
+    return;
+  }
   if (prevStatus && isFinishedStatus(prevStatus) && !isFinishedStatus(nextStatus)) {
     return;
+  }
+  if (nextStatus === "cancelled") {
+    addBoundedTombstone(state.cancelledTransferKeys, key);
   }
 
   const totalFiles =
@@ -261,6 +277,7 @@ function buildTransferCardHtml(t) {
   const key = escapeHtml(t._key || transferKey(t.session_id, t.direction));
   const busy = state.busyTransferActions.has(t._key || transferKey(t.session_id, t.direction));
   const finished = isFinishedStatus(f.status);
+  const isMobile = String(t.session_id || "").startsWith("mob-");
 
   const dirBadge = f.sending
     ? `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-indigo-500/15 text-indigo-300 border border-indigo-500/25">
@@ -273,7 +290,7 @@ function buildTransferCardHtml(t) {
        </span>`;
 
   const actionButtons = [];
-  if (f.status === "transferring") {
+  if (!isMobile && f.status === "transferring") {
     actionButtons.push(`
       <button type="button" data-transfer-action="pause" data-session-id="${sid}" data-direction="${dir}" data-transfer-key="${key}" ${busy ? "disabled" : ""}
         class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700/80 transition-colors disabled:opacity-50"
@@ -284,8 +301,9 @@ function buildTransferCardHtml(t) {
     `);
   }
   const canResume =
-    (f.status === "paused" && f.pausedBy !== "remote") ||
-    (f.status === "reconnecting" && f.sending);
+    !isMobile &&
+    ((f.status === "paused" && f.pausedBy !== "remote") ||
+      (f.status === "reconnecting" && f.sending));
   if (canResume) {
     actionButtons.push(`
       <button type="button" data-transfer-action="resume" data-session-id="${sid}" data-direction="${dir}" data-transfer-key="${key}" ${busy ? "disabled" : ""}
@@ -302,15 +320,16 @@ function buildTransferCardHtml(t) {
         class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium bg-slate-800 hover:bg-rose-500/20 hover:text-rose-300 hover:border-rose-500/40 text-slate-300 border border-slate-700/80 transition-colors disabled:opacity-50"
         title="Batalkan transfer" aria-label="Batalkan transfer">
         <svg class="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
-        <span>Cancel</span>
+        <span>${isMobile ? "Batal" : "Cancel"}</span>
       </button>
     `);
   } else {
     actionButtons.push(`
       <button type="button" data-transfer-action="dismiss" data-session-id="${sid}" data-direction="${dir}" data-transfer-key="${key}"
         class="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition-colors"
-        title="Hapus dari daftar" aria-label="Hapus dari daftar">
+        title="${isMobile ? "Tutup" : "Hapus dari daftar"}" aria-label="${isMobile ? "Tutup" : "Hapus dari daftar"}">
         <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        ${isMobile ? "<span>Tutup</span>" : ""}
       </button>
     `);
   }
@@ -328,7 +347,7 @@ function buildTransferCardHtml(t) {
 
   const showErrorLine = Boolean(f.errorMessage) && (f.status === "error" || f.status === "cancelled");
   const errorColorClass = f.status === "cancelled" ? "text-amber-300" : "text-rose-300";
-  const errorLine = `<p data-field="error" class="${showErrorLine ? "" : "hidden "}text-[11px] ${errorColorClass} mt-1 truncate" title="${escapeHtml(f.errorMessage)}">${showErrorLine ? escapeHtml(f.errorMessage) : ""}</p>`;
+  const errorLine = `<p data-field="error" class="${showErrorLine ? "" : "hidden "}text-[11px] ${errorColorClass} mt-1 break-words select-text" title="${escapeHtml(f.errorMessage)}">${showErrorLine ? escapeHtml(f.errorMessage) : ""}</p>`;
 
   return `
     <article
@@ -336,6 +355,7 @@ function buildTransferCardHtml(t) {
       data-status="${escapeHtml(f.status)}"
       data-paused-by="${escapeHtml(f.pausedBy || "")}"
       data-busy="${busy ? "1" : "0"}"
+      data-mobile="${isMobile ? "1" : "0"}"
       class="p-3 rounded-xl bg-slate-900/90 border border-slate-800/90 hover:border-slate-700/80 transition-colors"
     >
       <div class="flex items-center justify-between gap-3">
@@ -441,6 +461,11 @@ function updateTransferCardInPlace(cardEl, t) {
 }
 
 export function renderTransfersNow() {
+  if (state.transferRenderRaf !== null) {
+    window.cancelAnimationFrame(state.transferRenderRaf);
+    state.transferRenderRaf = null;
+  }
+
   const sessions = Array.from(state.transfers.values()).reverse();
   const total = sessions.length;
 
@@ -512,6 +537,7 @@ export async function handleTransferAction(action, sessionId, direction, key) {
   const resolvedKey = key || transferKey(sessionId, direction);
 
   if (action === "dismiss") {
+    addBoundedTombstone(state.dismissedTransferKeys, resolvedKey);
     state.transfers.delete(resolvedKey);
     renderTransfersNow();
     return;
@@ -533,6 +559,7 @@ export async function handleTransferAction(action, sessionId, direction, key) {
   try {
     await safeInvoke(cmd, { sessionId, direction: normalizedDirection(direction) });
     if (action === "cancel") {
+      addBoundedTombstone(state.cancelledTransferKeys, resolvedKey);
       const existing = state.transfers.get(resolvedKey);
       if (existing && !isFinishedStatus(existing.status)) {
         upsertTransfer(

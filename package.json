@@ -1,6 +1,6 @@
 {
   "name": "fast-transfer",
-  "version": "0.2.0",
+  "version": "0.2.4",
   "description": "Zero-config high-speed LAN & Wi-Fi file transfer desktop app",
   "author": "TcalaNU <https://github.com/TcalaNU>",
   "license": "MIT",
@@ -13,7 +13,7 @@
     "tauri": "tauri",
     "icons": "node scripts/make-icon.mjs && tauri icon app-icon.png",
     "test": "cd src-tauri && cargo test",
-    "lint": "cd src-tauri && cargo clippy --all-targets"
+    "lint": "cd src-tauri && cargo clippy --all-targets -- -D warnings"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.2.0"

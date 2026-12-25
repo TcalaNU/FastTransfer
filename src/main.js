@@ -8,10 +8,11 @@ import {
   isFinishedStatus,
   isSendDirection,
   normalizedDirection,
+  normalizePathKey,
   normalizeStatus,
   transferKey,
 } from "./js/format.js";
-import { dom, hasInvoke, listen, safeInvoke, state } from "./js/state.js";
+import { addBoundedTombstone, dom, hasInvoke, listen, safeInvoke, state } from "./js/state.js";
 import {
   handleTransferAction,
   renderTransfersNow,
@@ -19,35 +20,76 @@ import {
   upsertTransfer,
 } from "./js/transfers.js";
 import {
+  addMobileSharedPaths,
   addPathsToQueue,
   clearQueue,
   handleIncomingRequestAction,
+  handleMobileBatchAction,
+  handleMobileClientAction,
   removePendingRequestLocal,
   removeQueueItem,
   removeSpecificPathsFromQueue,
   renderIncomingModal,
   renderIncomingRequests,
   renderLocalInfo,
+  renderMobileShareList,
   renderPeers,
   renderQueue,
   setMode,
+  startMobilePortal,
+  stopMobilePortal,
+  syncMobileSharedPaths,
   trapModalFocus,
   updateDiscoveryStatusUI,
+  updateMobilePortalUI,
   updatePeers,
   updateSendButton,
 } from "./js/ui.js";
 
+function isDropAllowed() {
+  if (
+    !dom.incomingModal.classList.contains("hidden") ||
+    !dom.exitConfirmModal.classList.contains("hidden")
+  ) {
+    return false;
+  }
+  if (state.mode === "send") return !state.isStartingSend;
+  if (state.mode === "mobile") return !state.isSyncingMobileShare;
+  return false;
+}
+
 function setDropzoneActive(active) {
   if (state.isDragging === active) return;
   state.isDragging = active;
-  dom.dropzone.classList.toggle("dropzone-active", active);
-  if (active) {
-    dom.dropzoneTitle.textContent = "Lepaskan untuk menambahkan ke antrean";
-    dom.dropzoneSubtitle.textContent = "File dan folder akan langsung siap dikirim";
-  } else {
+
+  if (!active) {
+    dom.dropzone.classList.remove("dropzone-active");
     dom.dropzoneTitle.textContent = "Tarik & lepas file atau folder di sini";
     dom.dropzoneSubtitle.textContent =
       "Mendukung banyak file sekaligus dan struktur folder bertingkat";
+    dom.mobileDropzone?.classList.remove("dropzone-active");
+    if (dom.mobileDropzoneTitle) {
+      dom.mobileDropzoneTitle.textContent = "Bagikan File atau Folder ke HP";
+    }
+    if (dom.mobileDropzoneSubtitle) {
+      dom.mobileDropzoneSubtitle.textContent =
+        "File yang Anda pilih di sini bisa langsung diunduh satu per satu dari browser HP.";
+    }
+    return;
+  }
+
+  if (state.mode === "mobile" && dom.mobileDropzone) {
+    dom.mobileDropzone.classList.add("dropzone-active");
+    if (dom.mobileDropzoneTitle) {
+      dom.mobileDropzoneTitle.textContent = "Lepaskan untuk membagikan ke HP";
+    }
+    if (dom.mobileDropzoneSubtitle) {
+      dom.mobileDropzoneSubtitle.textContent = "File siap diunduh dari browser HP";
+    }
+  } else if (state.mode === "send") {
+    dom.dropzone.classList.add("dropzone-active");
+    dom.dropzoneTitle.textContent = "Lepaskan untuk menambahkan ke antrean";
+    dom.dropzoneSubtitle.textContent = "File dan folder akan langsung siap dikirim";
   }
 }
 
@@ -79,7 +121,7 @@ async function setupNativeDragDrop() {
       const payload = event?.payload;
       if (!payload) return;
       if (payload.type === "enter" || payload.type === "over") {
-        setDropzoneActive(true);
+        setDropzoneActive(isDropAllowed());
       } else if (payload.type === "leave" || payload.type === "cancel" || payload.type === "drop") {
         setDropzoneActive(false);
       }
@@ -105,6 +147,11 @@ function cleanupListeners() {
     window.cancelAnimationFrame(state.transferRenderRaf);
     state.transferRenderRaf = null;
   }
+  if (state.modalSafetyTimer !== null) {
+    window.clearTimeout(state.modalSafetyTimer);
+    state.modalSafetyTimer = null;
+  }
+  state.modalSafetyLockActive = false;
   state.listenersInitialized = false;
 }
 
@@ -112,7 +159,6 @@ async function setupTauriListeners() {
   if (typeof listen !== "function" || state.listenersInitialized) {
     return;
   }
-  state.listenersInitialized = true;
 
   const register = async (eventName, handler) => {
     const unlisten = await listen(eventName, handler);
@@ -121,176 +167,255 @@ async function setupTauriListeners() {
     }
   };
 
-  await register("peers-updated", (event) => {
-    state.lastEventSeq += 1;
-    updatePeers(event.payload);
-  });
+  try {
+    await register("peers-updated", (event) => {
+      state.peerEventSeq += 1;
+      updatePeers(event.payload);
+    });
 
-  await register("local-info-updated", (event) => {
-    const updated = event.payload;
-    if (!updated || typeof updated !== "object") return;
-    state.localInfo = { ...state.localInfo, ...updated };
-    renderLocalInfo();
-  });
+    await register("local-info-updated", (event) => {
+      const updated = event.payload;
+      if (!updated || typeof updated !== "object") return;
+      state.localInfo = { ...state.localInfo, ...updated };
+      renderLocalInfo();
+    });
 
-  await register("discovery-status-updated", (event) => {
-    const st = event.payload;
-    updateDiscoveryStatusUI(st);
-    if (st?.udp_degraded && st?.message) {
-      showToast(st.message, "warning", 5200);
-    }
-  });
-
-  await register("native-files-dropped", (event) => {
-    if (!dom.incomingModal.classList.contains("hidden") || !dom.exitConfirmModal.classList.contains("hidden")) {
-      return;
-    }
-    const items = Array.isArray(event.payload) ? event.payload : [];
-    if (items.length === 0) return;
-
-    if (state.mode !== "send") {
-      setMode("send");
-    }
-    let added = 0;
-    for (const item of items) {
-      if (item && typeof item.path === "string" && item.path.trim()) {
-        added += addPathsToQueue([item.path], { markAsFolder: Boolean(item.is_dir) });
+    await register("discovery-status-updated", (event) => {
+      const st = event.payload;
+      updateDiscoveryStatusUI(st);
+      if (st?.udp_degraded && st?.message) {
+        showToast(st.message, "warning", 5200);
       }
-    }
-    if (added > 0) {
-      showToast(`${added} item ditambahkan ke antrean kirim`, "success", 2800);
-    } else {
-      showToast("Item sudah ada di antrean", "info", 2400);
-    }
-  });
+    });
 
-  await register("incoming-transfer-request", (event) => {
-    state.lastEventSeq += 1;
-    const req = event.payload;
-    if (!req || !req.session_id) return;
-    state.pendingRequests.set(req.session_id, req);
-    renderIncomingRequests();
-    showToast(
-      `Permintaan masuk dari ${req.sender_name || req.sender_ip} (${req.file_count ?? 0} file, ${formatBytes(req.total_bytes)})`,
-      "info",
-      5000
-    );
-  });
+    await register("mobile-portal-updated", (event) => {
+      updateMobilePortalUI(event.payload);
+    });
 
-  await register("incoming-transfer-closed", (event) => {
-    state.lastEventSeq += 1;
-    const sid = event.payload;
-    if (typeof sid === "string" && state.pendingRequests.has(sid)) {
-      removePendingRequestLocal(sid);
+    await register("native-files-dropped", async (event) => {
+      if (
+        (state.mode !== "send" && state.mode !== "mobile") ||
+        !dom.incomingModal.classList.contains("hidden") ||
+        !dom.exitConfirmModal.classList.contains("hidden")
+      ) {
+        return;
+      }
+
+      const items = Array.isArray(event.payload) ? event.payload : [];
+      if (items.length === 0) return;
+
+      const validPaths = [];
+      const folderPaths = [];
+      for (const item of items) {
+        if (item && typeof item.path === "string" && item.path.trim()) {
+          validPaths.push(item.path);
+          if (item.is_dir) {
+            folderPaths.push(item.path);
+          }
+        }
+      }
+      if (validPaths.length === 0) return;
+
+      if (state.mode === "mobile") {
+        if (state.isSyncingMobileShare) {
+          showToast("Sedang memperbarui daftar bagikan HP, tunggu sebentar...", "warning", 2400);
+          return;
+        }
+        await addMobileSharedPaths(validPaths, { folderPaths });
+        return;
+      }
+
+      if (state.isStartingSend) {
+        showToast("Sedang memulai transfer, tunggu sebentar...", "warning", 2400);
+        return;
+      }
+
+      const added = addPathsToQueue(validPaths, { folderPaths });
+      if (added > 0) {
+        showToast(`${added} item ditambahkan ke antrean kirim`, "success", 2800);
+      } else {
+        showToast("Item sudah ada di antrean", "info", 2400);
+      }
+    });
+
+    await register("incoming-transfer-request", (event) => {
+      state.pendingEventSeq += 1;
+      const req = event.payload;
+      if (!req || !req.session_id) return;
+      state.closedPendingIds.delete(req.session_id);
+      state.pendingRequests.set(req.session_id, req);
       renderIncomingRequests();
-    }
-  });
+      showToast(
+        `Permintaan masuk dari ${req.sender_name || req.sender_ip} (${req.file_count ?? 0} file, ${formatBytes(req.total_bytes)})`,
+        "info",
+        5000
+      );
+    });
 
-  await register("transfer-warning", (event) => {
-    if (typeof event.payload === "string" && event.payload.trim()) {
-      showToast(event.payload, "warning", 5200);
-    }
-  });
+    await register("incoming-transfer-closed", (event) => {
+      state.pendingEventSeq += 1;
+      const sid = event.payload;
+      if (typeof sid === "string") {
+        addBoundedTombstone(state.closedPendingIds, sid);
+        if (state.pendingRequests.has(sid)) {
+          removePendingRequestLocal(sid);
+          renderIncomingRequests();
+        }
+      }
+    });
 
-  await register("transfer-progress", (event) => {
-    state.lastEventSeq += 1;
-    const progress = event.payload;
-    if (!progress || !progress.session_id) return;
+    await register("transfer-warning", (event) => {
+      if (typeof event.payload === "string" && event.payload.trim()) {
+        showToast(extractErrorMessage(event.payload), "warning", 5200);
+      }
+    });
 
-    const status = normalizeStatus(progress.status);
-    if (status !== "pending" && state.pendingRequests.has(progress.session_id)) {
-      removePendingRequestLocal(progress.session_id);
-      renderIncomingRequests();
-    }
+    await register("transfer-progress", (event) => {
+      state.transferEventSeq += 1;
+      const progress = event.payload;
+      if (!progress || !progress.session_id) return;
 
-    upsertTransfer(progress);
-  });
+      const status = normalizeStatus(progress.status);
+      if (status !== "pending") {
+        state.pendingEventSeq += 1;
+        addBoundedTombstone(state.closedPendingIds, progress.session_id);
+        if (state.pendingRequests.has(progress.session_id)) {
+          removePendingRequestLocal(progress.session_id);
+          renderIncomingRequests();
+        }
+      }
 
-  await register("transfer-completed", (event) => {
-    state.lastEventSeq += 1;
-    const data = event.payload;
-    if (!data || !data.session_id) return;
+      upsertTransfer(progress);
+    });
 
-    if (state.pendingRequests.has(data.session_id)) {
-      removePendingRequestLocal(data.session_id);
-      renderIncomingRequests();
-    }
+    await register("transfer-completed", (event) => {
+      state.transferEventSeq += 1;
+      const data = event.payload;
+      if (!data || !data.session_id) return;
 
-    const direction = normalizedDirection(data.direction);
-    const key = transferKey(data.session_id, direction);
-    const existing = state.transfers.get(key) || {};
-    const totalFiles = data.file_count ?? existing.total_files ?? 0;
-    const totalBytes = data.total_bytes ?? existing.total_bytes ?? 0;
-    const peerName = data.peer_name ?? existing.peer_name ?? "Perangkat LAN";
+      state.pendingEventSeq += 1;
+      addBoundedTombstone(state.closedPendingIds, data.session_id);
+      if (state.pendingRequests.has(data.session_id)) {
+        removePendingRequestLocal(data.session_id);
+        renderIncomingRequests();
+      }
 
-    upsertTransfer(
-      {
-        ...existing,
-        session_id: data.session_id,
-        direction,
-        peer_name: peerName,
-        file_index: totalFiles,
-        total_files: totalFiles,
-        bytes_transferred: totalBytes,
-        total_bytes: totalBytes,
-        percent: 100,
-        speed_mbps: 0,
-        eta_secs: 0,
-        save_dir: data.save_dir || existing.save_dir,
-        status: "completed",
-      },
-      { immediate: true }
-    );
-
-    const summary = `${totalFiles} file (${formatBytes(totalBytes)})`;
-    if (isSendDirection(direction)) {
-      showToast(`Pengiriman ke ${peerName} selesai — ${summary}`, "success", 5200);
-    } else {
-      const dest = data.save_dir ? ` di ${data.save_dir}` : "";
-      showToast(`Transfer dari ${peerName} selesai — ${summary}${dest}`, "success", 5600);
-    }
-  });
-
-  await register("transfer-error", (event) => {
-    state.lastEventSeq += 1;
-    const data = event.payload;
-    if (!data) return;
-
-    const sid = data.session_id;
-    const isRejection = Boolean(data.is_rejection);
-    const message = data.message || "Terjadi kesalahan saat transfer.";
-
-    if (sid && state.pendingRequests.has(sid)) {
-      removePendingRequestLocal(sid);
-      renderIncomingRequests();
-    }
-
-    if (sid) {
-      const dir = normalizedDirection(data.direction);
-      const key = transferKey(sid, dir);
+      const direction = normalizedDirection(data.direction);
+      const key = transferKey(data.session_id, direction);
       const existing = state.transfers.get(key) || {};
+      const totalFiles = data.file_count ?? existing.total_files ?? 0;
+      const totalBytes = data.total_bytes ?? existing.total_bytes ?? 0;
+      const peerName = data.peer_name ?? existing.peer_name ?? "Perangkat LAN";
+
       upsertTransfer(
         {
           ...existing,
-          session_id: sid,
-          direction: dir,
-          peer_name: existing.peer_name || "Perangkat LAN",
+          session_id: data.session_id,
+          direction,
+          peer_name: peerName,
+          file_index: totalFiles,
+          total_files: totalFiles,
+          bytes_transferred: totalBytes,
+          total_bytes: totalBytes,
+          percent: 100,
           speed_mbps: 0,
-          eta_secs: null,
-          status: isRejection ? "cancelled" : "error",
-          error_message: extractErrorMessage(message),
+          eta_secs: 0,
+          save_dir: data.save_dir || existing.save_dir,
+          status: "completed",
         },
         { immediate: true }
       );
-    }
 
-    showToast(extractErrorMessage(message), isRejection ? "warning" : "error", 6000);
-  });
+      const summary = `${totalFiles} file (${formatBytes(totalBytes)})`;
+      if (isSendDirection(direction)) {
+        showToast(`Pengiriman ke ${peerName} selesai — ${summary}`, "success", 5200);
+      } else {
+        const dest = data.save_dir ? ` di ${data.save_dir}` : "";
+        showToast(`Transfer dari ${peerName} selesai — ${summary}${dest}`, "success", 5600);
+      }
+    });
 
-  await register("close-requested-with-active", () => {
-    dom.exitConfirmModal.classList.remove("hidden");
-    dom.btnExitCancel?.focus();
-  });
+    await register("transfer-error", (event) => {
+      state.transferEventSeq += 1;
+      const data = event.payload;
+      if (!data) return;
+
+      const sid = data.session_id;
+      const isRejection = Boolean(data.is_rejection);
+      const message = data.message || "Terjadi kesalahan saat transfer.";
+
+      if (sid) {
+        state.pendingEventSeq += 1;
+        addBoundedTombstone(state.closedPendingIds, sid);
+        if (state.pendingRequests.has(sid)) {
+          removePendingRequestLocal(sid);
+          renderIncomingRequests();
+        }
+      }
+
+      if (sid) {
+        const dir = normalizedDirection(data.direction);
+        const key = transferKey(sid, dir);
+        const existing = state.transfers.get(key);
+        const existingStatus = existing ? normalizeStatus(existing.status) : null;
+
+        if (
+          state.dismissedTransferKeys.has(key) ||
+          state.cancelledTransferKeys.has(key) ||
+          existingStatus === "cancelled" ||
+          existingStatus === "completed"
+        ) {
+          return;
+        }
+
+        if (isRejection) {
+          addBoundedTombstone(state.cancelledTransferKeys, key);
+        }
+
+        upsertTransfer(
+          {
+            ...(existing || {}),
+            session_id: sid,
+            direction: dir,
+            peer_name: existing?.peer_name || "Perangkat LAN",
+            speed_mbps: 0,
+            eta_secs: null,
+            status: isRejection ? "cancelled" : "error",
+            error_message: extractErrorMessage(message),
+          },
+          { immediate: true }
+        );
+      }
+
+      showToast(extractErrorMessage(message), isRejection ? "warning" : "error", 6000);
+    });
+
+    await register("close-requested-with-active", () => {
+      if (
+        dom.exitConfirmModal.classList.contains("hidden") &&
+        document.activeElement &&
+        !dom.exitConfirmModal.contains(document.activeElement)
+      ) {
+        state.previousExitFocus = document.activeElement;
+      }
+      dom.exitConfirmModal.classList.remove("hidden");
+      dom.btnExitCancel?.focus();
+    });
+
+    state.listenersInitialized = true;
+  } catch (err) {
+    cleanupListeners();
+    throw err;
+  }
+}
+
+function closeExitConfirmModal() {
+  dom.exitConfirmModal.classList.add("hidden");
+  const prev = state.previousExitFocus;
+  state.previousExitFocus = null;
+  if (prev && document.contains(prev) && typeof prev.focus === "function") {
+    prev.focus();
+  }
 }
 
 function bindUIEvents() {
@@ -299,7 +424,7 @@ function bindUIEvents() {
   window.addEventListener("keydown", (e) => {
     if (!dom.exitConfirmModal.classList.contains("hidden")) {
       if (e.key === "Escape") {
-        dom.exitConfirmModal.classList.add("hidden");
+        closeExitConfirmModal();
       } else {
         trapModalFocus(dom.exitConfirmModal, e);
       }
@@ -315,9 +440,7 @@ function bindUIEvents() {
     }
   });
 
-  dom.btnExitCancel?.addEventListener("click", () => {
-    dom.exitConfirmModal.classList.add("hidden");
-  });
+  dom.btnExitCancel?.addEventListener("click", closeExitConfirmModal);
 
   dom.btnExitConfirm?.addEventListener("click", async () => {
     dom.btnExitConfirm.disabled = true;
@@ -329,17 +452,24 @@ function bindUIEvents() {
     }
   });
 
+  dom.btnLandingSend?.addEventListener("click", () => setMode("send"));
+  dom.btnLandingReceive?.addEventListener("click", () => setMode("receive"));
+  dom.btnLandingMobile?.addEventListener("click", () => setMode("mobile"));
   dom.tabSend.addEventListener("click", () => setMode("send"));
   dom.tabReceive.addEventListener("click", () => setMode("receive"));
+  dom.tabMobile?.addEventListener("click", () => setMode("mobile"));
   dom.btnModalGoReceive.addEventListener("click", () => setMode("receive"));
 
   dom.btnPickFiles.addEventListener("click", async () => {
-    if (state.isPickerBusy) return;
+    if (state.isPickerBusy || state.isStartingSend) return;
     state.isPickerBusy = true;
-    dom.btnPickFiles.disabled = true;
-    dom.btnPickFolder.disabled = true;
+    updateSendButton();
     try {
       const picked = await safeInvoke("pick_files");
+      if (state.isStartingSend) {
+        showToast("Transfer sedang dimulai, coba tambahkan setelah selesai.", "warning");
+        return;
+      }
       if (Array.isArray(picked) && picked.length > 0) {
         const added = addPathsToQueue(picked);
         if (added > 0) {
@@ -352,18 +482,20 @@ function bindUIEvents() {
       showToast(`Gagal memilih file: ${extractErrorMessage(err)}`, "error");
     } finally {
       state.isPickerBusy = false;
-      dom.btnPickFiles.disabled = false;
-      dom.btnPickFolder.disabled = false;
+      updateSendButton();
     }
   });
 
   dom.btnPickFolder.addEventListener("click", async () => {
-    if (state.isPickerBusy) return;
+    if (state.isPickerBusy || state.isStartingSend) return;
     state.isPickerBusy = true;
-    dom.btnPickFiles.disabled = true;
-    dom.btnPickFolder.disabled = true;
+    updateSendButton();
     try {
       const picked = await safeInvoke("pick_folder");
+      if (state.isStartingSend) {
+        showToast("Transfer sedang dimulai, coba tambahkan setelah selesai.", "warning");
+        return;
+      }
       if (typeof picked === "string" && picked.trim()) {
         const added = addPathsToQueue([picked], { markAsFolder: true });
         if (added > 0) {
@@ -376,28 +508,27 @@ function bindUIEvents() {
       showToast(`Gagal memilih folder: ${extractErrorMessage(err)}`, "error");
     } finally {
       state.isPickerBusy = false;
-      dom.btnPickFiles.disabled = false;
-      dom.btnPickFolder.disabled = false;
+      updateSendButton();
     }
   });
 
   dom.queueList.addEventListener("click", (e) => {
+    if (state.isStartingSend) return;
     const btn = e.target.closest("[data-remove-index]");
-    if (!btn) return;
+    if (!btn || btn.disabled) return;
     const idx = Number(btn.getAttribute("data-remove-index"));
     if (Number.isInteger(idx)) {
       removeQueueItem(idx);
     }
   });
-  dom.btnClearQueue.addEventListener("click", clearQueue);
+  dom.btnClearQueue.addEventListener("click", () => {
+    if (state.isStartingSend) return;
+    clearQueue();
+  });
 
   dom.peerList.addEventListener("click", (e) => {
     const btn = e.target.closest("[data-peer-id]");
     if (!btn) return;
-    if (btn.hasAttribute("data-legacy-v2")) {
-      showToast("Perangkat ini masih menjalankan FastTransfer v0.2 — harap update ke v0.3.", "warning");
-      return;
-    }
     const peerId = btn.getAttribute("data-peer-id");
     state.selectedPeerId = state.selectedPeerId === peerId ? null : peerId;
     renderPeers();
@@ -407,12 +538,13 @@ function bindUIEvents() {
   dom.btnSendNow.addEventListener("click", async () => {
     if (state.isStartingSend || state.queue.length === 0 || !state.selectedPeerId) return;
 
-    const peer = state.peers.find((p) => p.id === state.selectedPeerId && !p.legacy_v2);
+    const peer = state.peers.find((p) => p.id === state.selectedPeerId);
     if (!peer) return;
     const pathsToSend = [...state.queue];
     const peerId = state.selectedPeerId;
 
     state.isStartingSend = true;
+    renderQueue();
     updateSendButton();
 
     try {
@@ -443,6 +575,7 @@ function bindUIEvents() {
       showToast(`Gagal memulai transfer: ${extractErrorMessage(err)}`, "error", 5200);
     } finally {
       state.isStartingSend = false;
+      renderQueue();
       updateSendButton();
     }
   });
@@ -532,25 +665,179 @@ function bindUIEvents() {
   dom.btnClearFinished.addEventListener("click", () => {
     for (const [key, t] of Array.from(state.transfers.entries())) {
       if (isFinishedStatus(normalizeStatus(t.status))) {
+        addBoundedTombstone(state.dismissedTransferKeys, key);
         state.transfers.delete(key);
       }
     }
     renderTransfersNow();
   });
+
+  dom.btnMobileTogglePortal?.addEventListener("click", () => {
+    if (state.mobilePortal?.active) {
+      void stopMobilePortal();
+    } else {
+      void startMobilePortal();
+    }
+  });
+
+  dom.mobileIpSelect?.addEventListener("change", async (e) => {
+    const ip = e.target.value;
+    if (!ip) return;
+    try {
+      const snap = await safeInvoke("set_mobile_selected_ip", { ip });
+      if (snap) updateMobilePortalUI(snap);
+    } catch (err) {
+      showToast(`Gagal mengganti IP portal: ${extractErrorMessage(err)}`, "error");
+    }
+  });
+
+  dom.btnMobileCopyUrl?.addEventListener("click", async () => {
+    const url = state.mobilePortal?.url;
+    if (!url) return;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(url);
+      } else {
+        const temp = document.createElement("textarea");
+        temp.value = url;
+        temp.style.position = "fixed";
+        temp.style.opacity = "0";
+        document.body.appendChild(temp);
+        temp.select();
+        document.execCommand("copy");
+        temp.remove();
+      }
+      showToast("Link Portal HP disalin ke clipboard", "success", 2200);
+    } catch {
+      showToast("Gagal menyalin link ke clipboard", "error");
+    }
+  });
+
+  dom.mobileClientsList?.addEventListener("click", (e) => {
+    const clientBtn = e.target.closest("[data-mobile-client-action]");
+    if (clientBtn) {
+      const action = clientBtn.getAttribute("data-mobile-client-action");
+      const clientId = clientBtn.getAttribute("data-client-id");
+      void handleMobileClientAction(action, clientId);
+      return;
+    }
+    const batchBtn = e.target.closest("[data-mobile-batch-action]");
+    if (batchBtn) {
+      const action = batchBtn.getAttribute("data-mobile-batch-action");
+      const batchId = batchBtn.getAttribute("data-batch-id");
+      void handleMobileBatchAction(action, batchId);
+    }
+  });
+
+  dom.btnMobilePickReceiveDir?.addEventListener("click", async () => {
+    if (state.isPickerBusy) return;
+    state.isPickerBusy = true;
+    dom.btnMobilePickReceiveDir.disabled = true;
+    if (dom.btnPickReceiveDir) dom.btnPickReceiveDir.disabled = true;
+    try {
+      const picked = await safeInvoke("pick_receive_dir");
+      if (typeof picked === "string" && picked.trim()) {
+        state.localInfo.receive_dir = picked;
+        renderLocalInfo();
+        showToast("Folder tujuan simpan diperbarui", "success", 2800);
+      }
+    } catch (err) {
+      showToast(`Gagal mengubah folder tujuan: ${extractErrorMessage(err)}`, "error");
+    } finally {
+      state.isPickerBusy = false;
+      dom.btnMobilePickReceiveDir.disabled = false;
+      if (dom.btnPickReceiveDir) dom.btnPickReceiveDir.disabled = false;
+    }
+  });
+
+  dom.toggleMobileAutoAccept?.addEventListener("click", async () => {
+    const nextEnabled = !Boolean(state.mobilePortal?.auto_accept_uploads);
+    dom.toggleMobileAutoAccept.disabled = true;
+    try {
+      const snap = await safeInvoke("set_mobile_auto_accept", { enabled: nextEnabled });
+      if (snap) updateMobilePortalUI(snap);
+      showToast(
+        nextEnabled
+          ? "Terima otomatis dari HP diaktifkan"
+          : "Terima otomatis dari HP dinonaktifkan",
+        "info",
+        2400
+      );
+    } catch (err) {
+      showToast(`Gagal mengubah pengaturan HP: ${extractErrorMessage(err)}`, "error");
+    } finally {
+      dom.toggleMobileAutoAccept.disabled = false;
+    }
+  });
+
+  dom.btnMobilePickFiles?.addEventListener("click", async () => {
+    if (state.isPickerBusy || state.isSyncingMobileShare) return;
+    state.isPickerBusy = true;
+    renderMobileShareList();
+    try {
+      const picked = await safeInvoke("pick_files");
+      if (Array.isArray(picked) && picked.length > 0) {
+        await addMobileSharedPaths(picked);
+      }
+    } catch (err) {
+      showToast(`Gagal memilih file: ${extractErrorMessage(err)}`, "error");
+    } finally {
+      state.isPickerBusy = false;
+      renderMobileShareList();
+    }
+  });
+
+  dom.btnMobilePickFolder?.addEventListener("click", async () => {
+    if (state.isPickerBusy || state.isSyncingMobileShare) return;
+    state.isPickerBusy = true;
+    renderMobileShareList();
+    try {
+      const picked = await safeInvoke("pick_folder");
+      if (typeof picked === "string" && picked.trim()) {
+        await addMobileSharedPaths([picked], { markAsFolder: true });
+      }
+    } catch (err) {
+      showToast(`Gagal memilih folder: ${extractErrorMessage(err)}`, "error");
+    } finally {
+      state.isPickerBusy = false;
+      renderMobileShareList();
+    }
+  });
+
+  dom.mobileShareList?.addEventListener("click", (e) => {
+    if (state.isSyncingMobileShare) return;
+    const btn = e.target.closest("[data-mobile-remove-index]");
+    if (!btn || btn.disabled) return;
+    const idx = Number(btn.getAttribute("data-mobile-remove-index"));
+    if (!Number.isInteger(idx) || idx < 0 || idx >= state.mobileSharedPaths.length) return;
+    const nextPaths = state.mobileSharedPaths.slice();
+    const [removed] = nextPaths.splice(idx, 1);
+    const nextFolderKeys = new Set(state.mobileKnownFolderPaths);
+    if (removed) {
+      nextFolderKeys.delete(normalizePathKey(removed));
+    }
+    void syncMobileSharedPaths(nextPaths, nextFolderKeys);
+  });
+
+  dom.btnMobileClearShare?.addEventListener("click", () => {
+    if (state.isSyncingMobileShare) return;
+    void syncMobileSharedPaths([], new Set(), "Daftar bagikan HP dikosongkan");
+  });
 }
 
 async function init() {
   bindUIEvents();
-  setMode("send");
+  setMode("landing");
   renderQueue();
   renderPeers();
   renderIncomingRequests();
   renderTransfersNow();
+  renderMobileShareList();
   updateSendButton();
 
   try {
-    await setupNativeDragDrop();
     await setupTauriListeners();
+    await setupNativeDragDrop();
   } catch (err) {
     showToast(`Gagal menyiapkan listener Tauri: ${extractErrorMessage(err)}`, "error");
   }
@@ -573,30 +860,44 @@ async function init() {
 
   try {
     const dStatus = await safeInvoke("get_discovery_status");
-    if (dStatus) updateDiscoveryStatusUI(dStatus);
+    if (dStatus) {
+      updateDiscoveryStatusUI(dStatus);
+      if (dStatus.udp_degraded && dStatus.message) {
+        showToast(dStatus.message, dStatus.mdns_active ? "warning" : "error", 5200);
+      }
+    }
   } catch {
     // Optional discovery diagnostic status
   }
 
-  const seqBefore = state.lastEventSeq;
+  const peerSeqBefore = state.peerEventSeq;
   try {
     const peersSnap = await safeInvoke("get_peers");
-    if (state.lastEventSeq === seqBefore) {
+    if (state.peerEventSeq === peerSeqBefore) {
       updatePeers(peersSnap?.items ?? peersSnap);
     }
   } catch (err) {
     console.warn("Gagal memuat daftar peer awal:", err);
   }
 
+  const pendingSeqBefore = state.pendingEventSeq;
   try {
     const pendingSnap = await safeInvoke("get_pending_requests");
     if (pendingSnap?.items && Array.isArray(pendingSnap.items)) {
+      let changed = false;
       for (const req of pendingSnap.items) {
-        if (req?.session_id && !state.pendingRequests.has(req.session_id)) {
+        if (
+          req?.session_id &&
+          !state.closedPendingIds.has(req.session_id) &&
+          !state.pendingRequests.has(req.session_id)
+        ) {
           state.pendingRequests.set(req.session_id, req);
+          changed = true;
         }
       }
-      renderIncomingRequests();
+      if (changed || state.pendingEventSeq === pendingSeqBefore) {
+        renderIncomingRequests();
+      }
     }
   } catch (err) {
     console.warn("Gagal memuat permintaan tertunda:", err);
@@ -608,7 +909,11 @@ async function init() {
       for (const item of activeSnap.items) {
         if (item?.session_id) {
           const key = transferKey(item.session_id, item.direction);
-          if (!state.transfers.has(key)) {
+          if (
+            !state.dismissedTransferKeys.has(key) &&
+            !state.cancelledTransferKeys.has(key) &&
+            !state.transfers.has(key)
+          ) {
             upsertTransfer(item, { immediate: true });
           }
         }
@@ -616,6 +921,28 @@ async function init() {
     }
   } catch (err) {
     console.warn("Gagal memuat transfer aktif:", err);
+  }
+
+  try {
+    const mobileSnap = await safeInvoke("get_mobile_portal_status");
+    if (mobileSnap) {
+      updateMobilePortalUI(mobileSnap);
+    }
+  } catch {
+    // Mobile portal status optional during early startup
+  }
+
+  if (state.mode === "landing" && state.transfers.size > 0) {
+    const transfers = Array.from(state.transfers.values());
+    const activeTransfers = transfers.filter((t) => !isFinishedStatus(normalizeStatus(t.status)));
+    const targetList = activeTransfers.length > 0 ? activeTransfers : transfers;
+    const hasMobile = targetList.some((t) => String(t.session_id || "").startsWith("mob-"));
+    if (hasMobile) {
+      setMode("mobile");
+    } else {
+      const hasSend = targetList.some((t) => isSendDirection(t.direction));
+      setMode(hasSend ? "send" : "receive");
+    }
   }
 }
 

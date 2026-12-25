@@ -1,0 +1,1689 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#020617" />
+    <title>FastTransfer — Portal Ponsel</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg-base: #020617;
+        --bg-surface: #0f172a;
+        --bg-surface-2: #1e293b;
+        --border-subtle: rgba(148, 163, 184, 0.16);
+        --border-strong: rgba(148, 163, 184, 0.28);
+        --text-primary: #f8fafc;
+        --text-secondary: #94a3b8;
+        --text-muted: #64748b;
+        --accent: #4f46e5;
+        --accent-hover: #4338ca;
+        --accent-soft: rgba(79, 70, 229, 0.16);
+        --accent-text: #a5b4fc;
+        --success: #10b981;
+        --success-soft: rgba(16, 185, 129, 0.14);
+        --success-text: #6ee7b7;
+        --warning: #f59e0b;
+        --warning-soft: rgba(245, 158, 11, 0.14);
+        --warning-text: #fcd34d;
+        --danger: #ef4444;
+        --danger-soft: rgba(239, 68, 68, 0.14);
+        --danger-text: #fca5a5;
+        --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+          "Helvetica Neue", Arial, sans-serif;
+      }
+
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        min-height: 100%;
+        font-family: var(--font-sans);
+        background-color: var(--bg-base);
+        color: var(--text-primary);
+        -webkit-font-smoothing: antialiased;
+        -webkit-tap-highlight-color: transparent;
+      }
+
+      body {
+        background-image:
+          radial-gradient(
+            ellipse 90% 45% at 50% -10%,
+            rgba(79, 70, 229, 0.18),
+            transparent 70%
+          ),
+          radial-gradient(
+            ellipse 60% 35% at 95% 100%,
+            rgba(16, 185, 129, 0.08),
+            transparent 65%
+          );
+        padding: env(safe-area-inset-top) 16px
+          calc(24px + env(safe-area-inset-bottom)) 16px;
+      }
+
+      .hidden {
+        display: none !important;
+      }
+
+      .sr-only {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        margin: -1px;
+        overflow: hidden;
+        clip: rect(0, 0, 0, 0);
+        white-space: nowrap;
+        border: 0;
+      }
+
+      .app-shell {
+        width: 100%;
+        max-width: 560px;
+        margin: 0 auto;
+        padding-top: 16px;
+      }
+
+      .topbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        margin-bottom: 16px;
+      }
+
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-width: 0;
+      }
+
+      .brand-icon {
+        width: 40px;
+        height: 40px;
+        border-radius: 12px;
+        background: linear-gradient(135deg, #4f46e5, #6366f1);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+        box-shadow: 0 6px 18px rgba(79, 70, 229, 0.35);
+      }
+
+      .brand-icon svg {
+        width: 22px;
+        height: 22px;
+        color: #ffffff;
+      }
+
+      .brand-title {
+        font-size: 18px;
+        font-weight: 700;
+        letter-spacing: -0.01em;
+        line-height: 1.2;
+      }
+
+      .brand-sub {
+        font-size: 13px;
+        color: var(--text-secondary);
+        line-height: 1.3;
+        word-break: break-word;
+      }
+
+      .status-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 10px;
+        border-radius: 9999px;
+        font-size: 12px;
+        font-weight: 600;
+        background: var(--bg-surface);
+        border: 1px solid var(--border-subtle);
+        color: var(--text-secondary);
+        flex-shrink: 0;
+      }
+
+      .status-pill.connected {
+        background: var(--success-soft);
+        border-color: rgba(16, 185, 129, 0.3);
+        color: var(--success-text);
+      }
+
+      .status-pill.pending {
+        background: var(--warning-soft);
+        border-color: rgba(245, 158, 11, 0.3);
+        color: var(--warning-text);
+      }
+
+      .status-pill.error {
+        background: var(--danger-soft);
+        border-color: rgba(239, 68, 68, 0.3);
+        color: var(--danger-text);
+      }
+
+      .status-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 9999px;
+        background: currentColor;
+      }
+
+      .card {
+        background: rgba(15, 23, 42, 0.92);
+        border: 1px solid var(--border-subtle);
+        border-radius: 18px;
+        padding: 20px;
+        box-shadow: 0 14px 36px rgba(2, 6, 23, 0.55);
+      }
+
+      .center-card {
+        text-align: center;
+        padding: 28px 20px;
+      }
+
+      .pulse-ring {
+        width: 60px;
+        height: 60px;
+        margin: 0 auto 16px auto;
+        border-radius: 9999px;
+        background: var(--accent-soft);
+        border: 1px solid rgba(99, 102, 241, 0.4);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        position: relative;
+      }
+
+      .pulse-ring::after {
+        content: "";
+        position: absolute;
+        inset: -6px;
+        border-radius: 9999px;
+        border: 2px solid rgba(99, 102, 241, 0.35);
+        animation: pulse-out 1.8s ease-out infinite;
+      }
+
+      @keyframes pulse-out {
+        0% {
+          transform: scale(0.92);
+          opacity: 0.85;
+        }
+        100% {
+          transform: scale(1.28);
+          opacity: 0;
+        }
+      }
+
+      .error-badge {
+        width: 60px;
+        height: 60px;
+        margin: 0 auto 16px auto;
+        border-radius: 9999px;
+        background: var(--danger-soft);
+        border: 1px solid rgba(239, 68, 68, 0.35);
+        color: var(--danger-text);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+
+      .state-title {
+        font-size: 18px;
+        font-weight: 700;
+        margin: 0 0 8px 0;
+        color: var(--text-primary);
+      }
+
+      .state-desc {
+        font-size: 15px;
+        line-height: 1.5;
+        color: var(--text-secondary);
+        margin: 0;
+      }
+
+      .tabs {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 8px;
+        padding: 6px;
+        background: var(--bg-surface);
+        border: 1px solid var(--border-subtle);
+        border-radius: 14px;
+        margin-bottom: 14px;
+      }
+
+      .tab-btn {
+        min-height: 44px;
+        padding: 10px 12px;
+        border-radius: 10px;
+        border: 0;
+        background: transparent;
+        color: var(--text-secondary);
+        font-family: inherit;
+        font-size: 16px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: background-color 0.15s ease, color 0.15s ease;
+      }
+
+      .tab-btn.active {
+        background: var(--accent);
+        color: #ffffff;
+        box-shadow: 0 4px 14px rgba(79, 70, 229, 0.35);
+      }
+
+      .tab-btn:focus-visible,
+      .btn:focus-visible {
+        outline: 2px solid #818cf8;
+        outline-offset: 2px;
+      }
+
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 8px;
+        min-height: 44px;
+        padding: 10px 16px;
+        border-radius: 12px;
+        border: 1px solid transparent;
+        font-family: inherit;
+        font-size: 16px;
+        font-weight: 600;
+        line-height: 1.25;
+        text-decoration: none;
+        cursor: pointer;
+        user-select: none;
+        transition: background-color 0.15s ease, border-color 0.15s ease,
+          opacity 0.15s ease;
+      }
+
+      .btn:disabled {
+        opacity: 0.55;
+        cursor: not-allowed;
+      }
+
+      .btn-full {
+        width: 100%;
+      }
+
+      .btn-primary {
+        background: var(--accent);
+        color: #ffffff;
+      }
+
+      .btn-primary:hover:not(:disabled),
+      .btn-primary:active:not(:disabled) {
+        background: var(--accent-hover);
+      }
+
+      .btn-secondary {
+        background: var(--bg-surface-2);
+        border-color: var(--border-strong);
+        color: var(--text-primary);
+      }
+
+      .btn-secondary:hover:not(:disabled),
+      .btn-secondary:active:not(:disabled) {
+        background: #273549;
+      }
+
+      .btn-danger {
+        background: var(--danger-soft);
+        border-color: rgba(239, 68, 68, 0.35);
+        color: var(--danger-text);
+      }
+
+      .btn-ghost {
+        background: transparent;
+        border-color: var(--border-subtle);
+        color: var(--text-secondary);
+      }
+
+      .panel-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        flex-wrap: wrap;
+        margin-bottom: 14px;
+      }
+
+      .panel-summary {
+        font-size: 14px;
+        color: var(--text-secondary);
+      }
+
+      .notice {
+        padding: 12px 14px;
+        border-radius: 12px;
+        font-size: 14px;
+        line-height: 1.45;
+        margin-bottom: 12px;
+        border: 1px solid transparent;
+      }
+
+      .notice-warning {
+        background: var(--warning-soft);
+        border-color: rgba(245, 158, 11, 0.3);
+        color: var(--warning-text);
+      }
+
+      .notice-error {
+        background: var(--danger-soft);
+        border-color: rgba(239, 68, 68, 0.3);
+        color: var(--danger-text);
+      }
+
+      .empty-box {
+        padding: 24px 16px;
+        border-radius: 14px;
+        border: 1px dashed var(--border-strong);
+        background: rgba(2, 6, 23, 0.45);
+        text-align: center;
+        color: var(--text-secondary);
+        font-size: 15px;
+        line-height: 1.5;
+      }
+
+      .item-list {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+
+      .file-card {
+        background: rgba(2, 6, 23, 0.55);
+        border: 1px solid var(--border-subtle);
+        border-radius: 14px;
+        padding: 14px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+
+      .file-meta {
+        min-width: 0;
+      }
+
+      .file-name {
+        font-size: 15px;
+        font-weight: 600;
+        color: var(--text-primary);
+        line-height: 1.4;
+        word-break: break-word;
+        overflow-wrap: anywhere;
+      }
+
+      .file-sub {
+        margin-top: 4px;
+        font-size: 13px;
+        color: var(--text-secondary);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+
+      .upload-actions {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        margin-bottom: 14px;
+      }
+
+      .drop-cta {
+        min-height: 84px;
+        padding: 18px 16px;
+        border-radius: 16px;
+        border: 2px dashed rgba(99, 102, 241, 0.55);
+        background: rgba(79, 70, 229, 0.12);
+        color: var(--text-primary);
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        font-size: 16px;
+        font-weight: 600;
+        cursor: pointer;
+        text-align: center;
+      }
+
+      .drop-cta:active {
+        background: rgba(79, 70, 229, 0.22);
+      }
+
+      .drop-cta-sub {
+        font-size: 13px;
+        font-weight: 400;
+        color: var(--text-secondary);
+      }
+
+      .progress-track {
+        width: 100%;
+        height: 8px;
+        border-radius: 9999px;
+        background: var(--bg-surface-2);
+        overflow: hidden;
+      }
+
+      .progress-fill {
+        height: 100%;
+        width: 0%;
+        border-radius: 9999px;
+        background: linear-gradient(90deg, #4f46e5, #818cf8);
+        transition: width 0.15s ease;
+      }
+
+      .progress-fill.done {
+        background: var(--success);
+      }
+
+      .progress-fill.error {
+        background: var(--danger);
+      }
+
+      .status-text {
+        font-size: 13px;
+        line-height: 1.4;
+      }
+
+      .status-text.done {
+        color: var(--success-text);
+      }
+
+      .status-text.error {
+        color: var(--danger-text);
+      }
+
+      .status-text.waiting {
+        color: var(--warning-text);
+      }
+
+      .status-text.uploading {
+        color: var(--accent-text);
+      }
+
+      .queue-toolbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        flex-wrap: wrap;
+        margin-bottom: 10px;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="app-shell">
+      <header class="topbar">
+        <div class="brand">
+          <div class="brand-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z" />
+            </svg>
+          </div>
+          <div>
+            <h1 class="brand-title">FastTransfer</h1>
+            <p id="connection-subtitle" class="brand-sub">Menghubungkan ke PC...</p>
+          </div>
+        </div>
+        <div id="status-pill" class="status-pill pending">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="status-pill-text">Menghubungkan</span>
+        </div>
+      </header>
+
+      <!-- State: Pending PC Approval -->
+      <section id="view-pending" class="card center-card">
+        <div class="pulse-ring" aria-hidden="true">
+          <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#a5b4fc" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2" y="3" width="20" height="14" rx="2" />
+            <path d="M8 21h8" />
+            <path d="M12 17v4" />
+          </svg>
+        </div>
+        <h2 class="state-title">Menunggu Persetujuan di Layar PC...</h2>
+        <p class="state-desc">
+          Klik tombol Izinkan pada PC untuk mulai mengirim atau mengambil file.
+        </p>
+      </section>
+
+      <!-- State: Rejected / Unauthorized -->
+      <section id="view-rejected" class="card center-card hidden">
+        <div class="error-badge" aria-hidden="true">
+          <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="10" />
+            <path d="M15 9l-6 6" />
+            <path d="M9 9l6 6" />
+          </svg>
+        </div>
+        <h2 class="state-title">Tidak Dapat Terhubung</h2>
+        <p id="rejected-message" class="state-desc">
+          Akses ditolak atau link QR sudah kedaluwarsa. Scan ulang QR di PC.
+        </p>
+      </section>
+
+      <!-- State: Approved Portal -->
+      <section id="view-portal" class="hidden">
+        <nav class="tabs" role="tablist" aria-label="Mode transfer">
+          <button
+            id="tab-download"
+            type="button"
+            class="tab-btn active"
+            role="tab"
+            aria-selected="true"
+            aria-controls="panel-download"
+          >
+            Ambil dari PC
+          </button>
+          <button
+            id="tab-upload"
+            type="button"
+            class="tab-btn"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-upload"
+          >
+            Kirim ke PC
+          </button>
+        </nav>
+
+        <!-- Tab 1: Download from PC -->
+        <section id="panel-download" class="card" role="tabpanel" aria-labelledby="tab-download">
+          <div class="panel-header">
+            <span id="manifest-summary" class="panel-summary">Memuat daftar file...</span>
+            <button id="btn-refresh-manifest" type="button" class="btn btn-secondary">
+              Muat Ulang Daftar
+            </button>
+          </div>
+          <div id="manifest-error" class="notice notice-error hidden"></div>
+          <div id="manifest-empty" class="empty-box hidden">
+            Belum ada file yang dibagikan dari PC. Pilih file di PC dulu lalu muat ulang.
+          </div>
+          <div id="manifest-list" class="item-list"></div>
+        </section>
+
+        <!-- Tab 2: Upload to PC -->
+        <section id="panel-upload" class="card hidden" role="tabpanel" aria-labelledby="tab-upload">
+          <div class="upload-actions">
+            <button id="btn-pick-files" type="button" class="drop-cta">
+              <span>Pilih File / Foto / Video</span>
+              <span class="drop-cta-sub">Ketuk untuk memilih satu atau banyak file</span>
+            </button>
+            <input id="input-files" type="file" multiple class="sr-only" />
+
+            <button id="btn-pick-folder" type="button" class="btn btn-secondary btn-full hidden">
+              Pilih Folder
+            </button>
+            <input id="input-folder" type="file" webkitdirectory class="sr-only hidden" />
+          </div>
+
+          <div id="upload-batch-notice" class="notice notice-warning hidden"></div>
+          <div id="upload-error-notice" class="notice notice-error hidden"></div>
+
+          <div id="upload-queue-header" class="queue-toolbar hidden">
+            <span id="upload-queue-summary" class="panel-summary"></span>
+            <button id="btn-clear-done" type="button" class="btn btn-ghost">
+              Bersihkan Selesai
+            </button>
+          </div>
+
+          <div id="upload-empty" class="empty-box">
+            Pilih file atau foto dari ponsel untuk langsung dikirim ke PC.
+          </div>
+          <div id="upload-list" class="item-list"></div>
+        </section>
+      </section>
+    </main>
+
+    <script>
+      (function () {
+        "use strict";
+
+        var state = {
+          authStatus: "pending",
+          pcName: "",
+          autoAcceptUploads: true,
+          csrfToken: "",
+          activeTab: "download",
+          statusPollTimer: null,
+          statusPollInFlight: false,
+          manifestLoading: false,
+          queue: [],
+          activeXhr: null,
+          isUploading: false,
+          batchPollTimers: {}
+        };
+
+        var queueDomMap = {};
+
+        var elSubtitle = document.getElementById("connection-subtitle");
+        var elStatusPill = document.getElementById("status-pill");
+        var elStatusPillText = document.getElementById("status-pill-text");
+        var elViewPending = document.getElementById("view-pending");
+        var elViewRejected = document.getElementById("view-rejected");
+        var elRejectedMsg = document.getElementById("rejected-message");
+        var elViewPortal = document.getElementById("view-portal");
+
+        var elTabDownload = document.getElementById("tab-download");
+        var elTabUpload = document.getElementById("tab-upload");
+        var elPanelDownload = document.getElementById("panel-download");
+        var elPanelUpload = document.getElementById("panel-upload");
+
+        var elManifestSummary = document.getElementById("manifest-summary");
+        var elBtnRefresh = document.getElementById("btn-refresh-manifest");
+        var elManifestError = document.getElementById("manifest-error");
+        var elManifestEmpty = document.getElementById("manifest-empty");
+        var elManifestList = document.getElementById("manifest-list");
+
+        var elBtnPickFiles = document.getElementById("btn-pick-files");
+        var elInputFiles = document.getElementById("input-files");
+        var elBtnPickFolder = document.getElementById("btn-pick-folder");
+        var elInputFolder = document.getElementById("input-folder");
+        var elUploadBatchNotice = document.getElementById("upload-batch-notice");
+        var elUploadErrorNotice = document.getElementById("upload-error-notice");
+        var elUploadQueueHeader = document.getElementById("upload-queue-header");
+        var elUploadQueueSummary = document.getElementById("upload-queue-summary");
+        var elBtnClearDone = document.getElementById("btn-clear-done");
+        var elUploadEmpty = document.getElementById("upload-empty");
+        var elUploadList = document.getElementById("upload-list");
+
+        function generateId() {
+          if (window.crypto && typeof window.crypto.getRandomValues === "function") {
+            var bytes = new Uint8Array(16);
+            window.crypto.getRandomValues(bytes);
+            var hex = [];
+            for (var i = 0; i < bytes.length; i++) {
+              hex.push(bytes[i].toString(16).padStart(2, "0"));
+            }
+            return hex.join("");
+          }
+          return (
+            Date.now().toString(36) +
+            "-" +
+            Math.random().toString(36).slice(2, 10)
+          );
+        }
+
+        function formatBytes(bytes) {
+          var num = Number(bytes);
+          if (!Number.isFinite(num) || num <= 0) return "0 B";
+          var units = ["B", "KB", "MB", "GB", "TB"];
+          var idx = 0;
+          var val = num;
+          while (val >= 1024 && idx < units.length - 1) {
+            val /= 1024;
+            idx += 1;
+          }
+          if (idx === 0) return Math.round(val) + " B";
+          if (idx === 1) return val.toFixed(1) + " KB";
+          return val.toFixed(2) + " " + units[idx];
+        }
+
+        function formatSpeed(bytesPerSec) {
+          var num = Number(bytesPerSec);
+          if (!Number.isFinite(num) || num <= 0) return "";
+          var mbps = num / (1024 * 1024);
+          if (mbps >= 1) return mbps.toFixed(1) + " MB/s";
+          var kbps = num / 1024;
+          if (kbps >= 1) return Math.round(kbps) + " KB/s";
+          return Math.round(num) + " B/s";
+        }
+
+        function clearElement(node) {
+          while (node.firstChild) {
+            node.removeChild(node.firstChild);
+          }
+        }
+
+        function setView(viewName, rejectedReason) {
+          elViewPending.classList.add("hidden");
+          elViewRejected.classList.add("hidden");
+          elViewPortal.classList.add("hidden");
+
+          elStatusPill.classList.remove("pending", "connected", "error");
+
+          if (viewName === "pending") {
+            elViewPending.classList.remove("hidden");
+            elStatusPill.classList.add("pending");
+            elStatusPillText.textContent = "Menunggu PC";
+            elSubtitle.textContent = "Menunggu persetujuan...";
+          } else if (viewName === "rejected") {
+            elViewRejected.classList.remove("hidden");
+            elStatusPill.classList.add("error");
+            elStatusPillText.textContent = "Terputus";
+            elSubtitle.textContent = "Tidak terhubung";
+            elRejectedMsg.textContent =
+              rejectedReason ||
+              "Akses ditolak atau link QR sudah kedaluwarsa. Scan ulang QR di PC.";
+          } else if (viewName === "approved") {
+            elViewPortal.classList.remove("hidden");
+            elStatusPill.classList.add("connected");
+            elStatusPillText.textContent = "Terhubung";
+            var label = state.pcName ? "Terhubung ke " + state.pcName : "Terhubung ke PC";
+            elSubtitle.textContent = label;
+          }
+        }
+
+        function stopStatusPolling() {
+          if (state.statusPollTimer !== null) {
+            clearTimeout(state.statusPollTimer);
+            state.statusPollTimer = null;
+          }
+        }
+
+        function stopAllBatchPolling() {
+          var keys = Object.keys(state.batchPollTimers);
+          for (var i = 0; i < keys.length; i++) {
+            clearTimeout(state.batchPollTimers[keys[i]]);
+          }
+          state.batchPollTimers = {};
+        }
+
+        function handleAuthPayload(data, httpStatus) {
+          if (httpStatus === 401 || httpStatus === 403) {
+            state.authStatus = "unauthorized";
+            stopStatusPolling();
+            stopAllBatchPolling();
+            setView("rejected");
+            return;
+          }
+
+          if (!data || typeof data !== "object") {
+            return;
+          }
+
+          var status = String(data.status || "").toLowerCase();
+          if (typeof data.pc_name === "string" && data.pc_name.trim()) {
+            state.pcName = data.pc_name.trim();
+          }
+          if (typeof data.auto_accept_uploads === "boolean") {
+            state.autoAcceptUploads = data.auto_accept_uploads;
+          }
+          if (typeof data.csrf_token === "string" && data.csrf_token) {
+            state.csrfToken = data.csrf_token;
+          }
+
+          if (status === "approved") {
+            var wasApproved = state.authStatus === "approved";
+            state.authStatus = "approved";
+            stopStatusPolling();
+            setView("approved");
+            if (!wasApproved) {
+              loadManifest();
+            }
+          } else if (status === "rejected" || status === "unauthorized") {
+            state.authStatus = status;
+            stopStatusPolling();
+            stopAllBatchPolling();
+            setView("rejected");
+          } else {
+            state.authStatus = "pending";
+            setView("pending");
+            scheduleStatusPoll();
+          }
+        }
+
+        function scheduleStatusPoll() {
+          stopStatusPolling();
+          if (state.authStatus !== "pending") return;
+          state.statusPollTimer = setTimeout(function () {
+            pollStatusOnce();
+          }, 1500);
+        }
+
+        async function pollStatusOnce() {
+          if (state.statusPollInFlight || state.authStatus !== "pending") return;
+          state.statusPollInFlight = true;
+          try {
+            var res = await fetch("/api/status", {
+              method: "GET",
+              credentials: "same-origin",
+              headers: { "X-Requested-With": "FastTransfer" }
+            });
+            var data = null;
+            try {
+              data = await res.json();
+            } catch (_) {
+              data = null;
+            }
+            if (res.status === 401 || res.status === 403) {
+              handleAuthPayload(data, res.status);
+              return;
+            }
+            if (res.ok && data) {
+              handleAuthPayload(data, res.status);
+            } else {
+              scheduleStatusPoll();
+            }
+          } catch (_) {
+            scheduleStatusPoll();
+          } finally {
+            state.statusPollInFlight = false;
+          }
+        }
+
+        function extractTokenFromUrl() {
+          var token = "";
+          if (window.location.hash && window.location.hash.length > 1) {
+            var hashParams = new URLSearchParams(window.location.hash.slice(1));
+            token = hashParams.get("t") || "";
+          }
+          if (!token && window.location.search && window.location.search.length > 1) {
+            var searchParams = new URLSearchParams(window.location.search);
+            token = searchParams.get("t") || "";
+          }
+          if (window.location.hash || window.location.search) {
+            try {
+              window.history.replaceState(null, "", "/");
+            } catch (_) {
+              // Ignore history replacement error on restricted contexts
+            }
+          }
+          return token.trim();
+        }
+
+        async function bootstrapAuth() {
+          var token = extractTokenFromUrl();
+          if (!token) {
+            setView("pending");
+            await pollStatusOnce();
+            if (state.authStatus === "pending") {
+              scheduleStatusPoll();
+            }
+            return;
+          }
+
+          setView("pending");
+          try {
+            var res = await fetch("/api/auth", {
+              method: "POST",
+              credentials: "same-origin",
+              headers: {
+                "Content-Type": "application/json",
+                "X-Requested-With": "FastTransfer"
+              },
+              body: JSON.stringify({ token: token })
+            });
+            var data = null;
+            try {
+              data = await res.json();
+            } catch (_) {
+              data = null;
+            }
+            if (res.status === 401 || res.status === 403) {
+              handleAuthPayload(data, res.status);
+              return;
+            }
+            if (res.ok && data) {
+              handleAuthPayload(data, res.status);
+            } else {
+              setView(
+                "rejected",
+                "Gagal menyambung ke PC. Coba muat ulang halaman atau scan ulang QR di PC."
+              );
+            }
+          } catch (_) {
+            setView(
+              "rejected",
+              "Tidak dapat menjangkau PC. Pastikan ponsel dan PC ada di jaringan Wi-Fi yang sama."
+            );
+          }
+        }
+
+        function switchTab(tabName) {
+          state.activeTab = tabName;
+          var isDownload = tabName === "download";
+
+          elTabDownload.classList.toggle("active", isDownload);
+          elTabUpload.classList.toggle("active", !isDownload);
+          elTabDownload.setAttribute("aria-selected", isDownload ? "true" : "false");
+          elTabUpload.setAttribute("aria-selected", !isDownload ? "true" : "false");
+
+          elPanelDownload.classList.toggle("hidden", !isDownload);
+          elPanelUpload.classList.toggle("hidden", isDownload);
+        }
+
+        async function loadManifest() {
+          if (state.manifestLoading || state.authStatus !== "approved") return;
+          state.manifestLoading = true;
+          elBtnRefresh.disabled = true;
+          elBtnRefresh.textContent = "Memuat...";
+          elManifestError.classList.add("hidden");
+          elManifestError.textContent = "";
+
+          try {
+            var res = await fetch("/api/manifest", {
+              method: "GET",
+              credentials: "same-origin",
+              headers: { "X-Requested-With": "FastTransfer" }
+            });
+
+            if (res.status === 401 || res.status === 403) {
+              handleAuthPayload(null, res.status);
+              return;
+            }
+
+            if (!res.ok) {
+              elManifestError.textContent =
+                "Gagal memuat daftar file dari PC. Tekan Muat Ulang Daftar untuk mencoba lagi.";
+              elManifestError.classList.remove("hidden");
+              return;
+            }
+
+            var data = await res.json();
+            renderManifest(data);
+          } catch (_) {
+            elManifestError.textContent =
+              "Koneksi ke PC terganggu. Pastikan masih di jaringan Wi-Fi yang sama lalu muat ulang.";
+            elManifestError.classList.remove("hidden");
+          } finally {
+            state.manifestLoading = false;
+            elBtnRefresh.disabled = false;
+            elBtnRefresh.textContent = "Muat Ulang Daftar";
+          }
+        }
+
+        function renderManifest(data) {
+          var files = data && Array.isArray(data.files) ? data.files : [];
+          var totalBytes =
+            data && typeof data.total_bytes === "number" ? data.total_bytes : 0;
+          if (!totalBytes && files.length > 0) {
+            for (var k = 0; k < files.length; k++) {
+              totalBytes += Number(files[k].size || 0);
+            }
+          }
+
+          clearElement(elManifestList);
+
+          if (files.length === 0) {
+            elManifestSummary.textContent = "Belum ada file tersedia";
+            elManifestEmpty.classList.remove("hidden");
+            return;
+          }
+
+          elManifestEmpty.classList.add("hidden");
+          elManifestSummary.textContent =
+            files.length + " file • Total " + formatBytes(totalBytes);
+
+          for (var i = 0; i < files.length; i++) {
+            var file = files[i];
+            var card = document.createElement("article");
+            card.className = "file-card";
+
+            var meta = document.createElement("div");
+            meta.className = "file-meta";
+
+            var nameEl = document.createElement("div");
+            nameEl.className = "file-name";
+            nameEl.textContent = String(file.name || "Tanpa nama");
+
+            var subEl = document.createElement("div");
+            subEl.className = "file-sub";
+
+            var sizeEl = document.createElement("span");
+            sizeEl.textContent = formatBytes(file.size);
+            subEl.appendChild(sizeEl);
+
+            meta.appendChild(nameEl);
+            meta.appendChild(subEl);
+
+            var link = document.createElement("a");
+            link.className = "btn btn-primary btn-full";
+            link.href = "/api/files/" + encodeURIComponent(String(file.index));
+            link.setAttribute("download", "");
+            link.textContent = "Unduh";
+
+            card.appendChild(meta);
+            card.appendChild(link);
+            elManifestList.appendChild(card);
+          }
+        }
+
+        function mapUploadError(status) {
+          if (status === 401 || status === 403) {
+            return "Sesi berakhir atau izin ditolak oleh PC. Muat ulang halaman atau scan ulang QR di PC.";
+          }
+          if (status === 409) {
+            return "File dengan nama ini sudah ada di folder PC dan tidak bisa ditimpa.";
+          }
+          if (status === 413) {
+            return "Ukuran file melebihi batas yang diizinkan oleh PC.";
+          }
+          if (status === 507) {
+            return "Ruang penyimpanan di PC tidak cukup untuk menyimpan file ini.";
+          }
+          if (status === 0) {
+            return "Koneksi terputus saat mengirim file. Pastikan Wi-Fi tetap terhubung.";
+          }
+          return "Gagal mengirim file ke PC. Ketuk Coba Lagi untuk mengulang.";
+        }
+
+        function setupFolderButton() {
+          var testInput = document.createElement("input");
+          var hasWebkitDir = "webkitdirectory" in testInput;
+          var isIos =
+            /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+            (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+          if (hasWebkitDir && !isIos) {
+            elBtnPickFolder.classList.remove("hidden");
+            elInputFolder.classList.remove("hidden");
+          }
+        }
+
+        function updateQueueSummary() {
+          var total = state.queue.length;
+          if (total === 0) {
+            elUploadQueueHeader.classList.add("hidden");
+            elUploadEmpty.classList.remove("hidden");
+            return;
+          }
+
+          elUploadQueueHeader.classList.remove("hidden");
+          elUploadEmpty.classList.add("hidden");
+
+          var doneCount = 0;
+          for (var i = 0; i < total; i++) {
+            if (state.queue[i].status === "done") doneCount += 1;
+          }
+
+          elUploadQueueSummary.textContent =
+            doneCount + " dari " + total + " file selesai";
+          elBtnClearDone.disabled = doneCount === 0;
+        }
+
+        function ensureQueueCard(item) {
+          var existing = queueDomMap[item.id];
+          if (existing) return existing;
+
+          var card = document.createElement("article");
+          card.className = "file-card";
+
+          var meta = document.createElement("div");
+          meta.className = "file-meta";
+
+          var nameEl = document.createElement("div");
+          nameEl.className = "file-name";
+          nameEl.textContent = item.name;
+
+          var subEl = document.createElement("div");
+          subEl.className = "file-sub";
+
+          var bytesEl = document.createElement("span");
+          var speedEl = document.createElement("span");
+          subEl.appendChild(bytesEl);
+          subEl.appendChild(speedEl);
+
+          meta.appendChild(nameEl);
+          meta.appendChild(subEl);
+
+          var track = document.createElement("div");
+          track.className = "progress-track";
+          var fill = document.createElement("div");
+          fill.className = "progress-fill";
+          track.appendChild(fill);
+
+          var statusEl = document.createElement("div");
+          statusEl.className = "status-text";
+
+          var btnCancel = document.createElement("button");
+          btnCancel.type = "button";
+          btnCancel.className = "btn btn-danger btn-full";
+          btnCancel.textContent = "Batal";
+          btnCancel.addEventListener("click", function () {
+            cancelUploadItem(item.id);
+          });
+
+          var btnRetry = document.createElement("button");
+          btnRetry.type = "button";
+          btnRetry.className = "btn btn-secondary btn-full hidden";
+          btnRetry.textContent = "Coba Lagi";
+          btnRetry.addEventListener("click", function () {
+            retryUploadItem(item.id);
+          });
+
+          card.appendChild(meta);
+          card.appendChild(track);
+          card.appendChild(statusEl);
+          card.appendChild(btnCancel);
+          card.appendChild(btnRetry);
+
+          elUploadList.appendChild(card);
+
+          var refs = {
+            card: card,
+            bytesEl: bytesEl,
+            speedEl: speedEl,
+            fill: fill,
+            statusEl: statusEl,
+            btnCancel: btnCancel,
+            btnRetry: btnRetry
+          };
+          queueDomMap[item.id] = refs;
+          return refs;
+        }
+
+        function updateQueueItemDom(item) {
+          var refs = ensureQueueCard(item);
+          var pct = 0;
+          if (item.size > 0) {
+            pct = Math.min(100, Math.round((item.uploadedBytes / item.size) * 100));
+          } else if (item.status === "done") {
+            pct = 100;
+          }
+
+          if (item.status === "uploading") {
+            refs.bytesEl.textContent =
+              formatBytes(item.uploadedBytes) +
+              " / " +
+              formatBytes(item.size) +
+              " (" +
+              pct +
+              "%)";
+            refs.speedEl.textContent = formatSpeed(item.speedBytesPerSec);
+          } else if (item.status === "done") {
+            refs.bytesEl.textContent = formatBytes(item.size);
+            refs.speedEl.textContent = "100%";
+          } else {
+            refs.bytesEl.textContent = formatBytes(item.size);
+            refs.speedEl.textContent = "";
+          }
+
+          refs.fill.style.width = pct + "%";
+          refs.fill.classList.remove("done", "error");
+          refs.statusEl.className = "status-text";
+
+          if (item.status === "waiting_approval") {
+            refs.statusEl.classList.add("waiting");
+            refs.statusEl.textContent = "Menunggu PC menyetujui file masuk...";
+            refs.btnCancel.classList.remove("hidden");
+            refs.btnRetry.classList.add("hidden");
+          } else if (item.status === "queued") {
+            refs.statusEl.textContent = "Dalam antrean pengiriman...";
+            refs.btnCancel.classList.remove("hidden");
+            refs.btnRetry.classList.add("hidden");
+          } else if (item.status === "uploading") {
+            refs.statusEl.classList.add("uploading");
+            refs.statusEl.textContent = "Sedang mengirim ke PC...";
+            refs.btnCancel.classList.remove("hidden");
+            refs.btnRetry.classList.add("hidden");
+          } else if (item.status === "done") {
+            refs.fill.style.width = "100%";
+            refs.fill.classList.add("done");
+            refs.statusEl.classList.add("done");
+            refs.statusEl.textContent = "Terkirim ke PC";
+            refs.btnCancel.classList.add("hidden");
+            refs.btnRetry.classList.add("hidden");
+          } else if (item.status === "cancelled") {
+            refs.fill.classList.add("error");
+            refs.statusEl.classList.add("error");
+            refs.statusEl.textContent = item.errorText || "Pengiriman dibatalkan.";
+            refs.btnCancel.classList.add("hidden");
+            refs.btnRetry.classList.remove("hidden");
+          } else if (item.status === "error") {
+            refs.fill.classList.add("error");
+            refs.statusEl.classList.add("error");
+            refs.statusEl.textContent = item.errorText || "Gagal mengirim file.";
+            refs.btnCancel.classList.add("hidden");
+            refs.btnRetry.classList.remove("hidden");
+          }
+
+          updateQueueSummary();
+        }
+
+        function findQueueItem(id) {
+          for (var i = 0; i < state.queue.length; i++) {
+            if (state.queue[i].id === id) return state.queue[i];
+          }
+          return null;
+        }
+
+        function cancelUploadItem(id) {
+          var item = findQueueItem(id);
+          if (!item) return;
+
+          if (item.status === "uploading" && item.xhr) {
+            item.xhr.abort();
+            return;
+          }
+
+          if (item.status === "queued" || item.status === "waiting_approval") {
+            item.status = "cancelled";
+            item.errorText = "Pengiriman dibatalkan.";
+            updateQueueItemDom(item);
+          }
+        }
+
+        function retryUploadItem(id) {
+          var item = findQueueItem(id);
+          if (!item) return;
+
+          if (!item.batchApproved && !state.autoAcceptUploads) {
+            item.status = "waiting_approval";
+            item.uploadedBytes = 0;
+            item.speedBytesPerSec = 0;
+            item.errorText = "";
+            updateQueueItemDom(item);
+            requestBatchApproval(item.batchId, [item]);
+            return;
+          }
+
+          item.status = "queued";
+          item.uploadedBytes = 0;
+          item.speedBytesPerSec = 0;
+          item.errorText = "";
+          updateQueueItemDom(item);
+          processUploadQueue();
+        }
+
+        function clearCompletedItems() {
+          var kept = [];
+          for (var i = 0; i < state.queue.length; i++) {
+            var item = state.queue[i];
+            if (item.status === "done") {
+              var refs = queueDomMap[item.id];
+              if (refs && refs.card && refs.card.parentNode) {
+                refs.card.parentNode.removeChild(refs.card);
+              }
+              delete queueDomMap[item.id];
+            } else {
+              kept.push(item);
+            }
+          }
+          state.queue = kept;
+          updateQueueSummary();
+        }
+
+        async function refreshLatestStatusBeforeUpload() {
+          try {
+            var res = await fetch("/api/status", {
+              method: "GET",
+              credentials: "same-origin",
+              headers: { "X-Requested-With": "FastTransfer" }
+            });
+            if (res.status === 401 || res.status === 403) {
+              handleAuthPayload(null, res.status);
+              return false;
+            }
+            if (res.ok) {
+              var data = await res.json();
+              if (typeof data.auto_accept_uploads === "boolean") {
+                state.autoAcceptUploads = data.auto_accept_uploads;
+              }
+              if (typeof data.csrf_token === "string" && data.csrf_token) {
+                state.csrfToken = data.csrf_token;
+              }
+              if (data.status === "rejected" || data.status === "unauthorized") {
+                handleAuthPayload(data, res.status);
+                return false;
+              }
+            }
+          } catch (_) {
+            // Fall back to existing state if status refresh briefly fails
+          }
+          return true;
+        }
+
+        async function requestBatchApproval(batchId, batchItems) {
+          elUploadBatchNotice.textContent = "Menunggu PC menyetujui file masuk...";
+          elUploadBatchNotice.classList.remove("hidden");
+          elUploadErrorNotice.classList.add("hidden");
+
+          var payloadFiles = [];
+          for (var i = 0; i < batchItems.length; i++) {
+            payloadFiles.push({
+              name: batchItems[i].name,
+              size: batchItems[i].size
+            });
+          }
+
+          try {
+            var res = await fetch("/api/upload-batch", {
+              method: "POST",
+              credentials: "same-origin",
+              headers: {
+                "Content-Type": "application/json",
+                "X-FT-CSRF": state.csrfToken,
+                "X-Requested-With": "FastTransfer"
+              },
+              body: JSON.stringify({
+                batch_id: batchId,
+                files: payloadFiles
+              })
+            });
+
+            if (res.status === 401 || res.status === 403) {
+              elUploadBatchNotice.classList.add("hidden");
+              markBatchItemsError(
+                batchItems,
+                "Izin ditolak atau sesi berakhir. Muat ulang halaman atau scan ulang QR di PC."
+              );
+              return;
+            }
+
+            if (!res.ok) {
+              elUploadBatchNotice.classList.add("hidden");
+              markBatchItemsError(
+                batchItems,
+                "Gagal meminta persetujuan PC. Ketuk Coba Lagi."
+              );
+              return;
+            }
+
+            var data = await res.json();
+            var batchStatus = String((data && data.status) || "pending").toLowerCase();
+            if (batchStatus === "approved") {
+              approveBatchItems(batchId);
+            } else if (batchStatus === "rejected") {
+              rejectBatchItems(batchId);
+            } else {
+              pollBatchApproval(batchId);
+            }
+          } catch (_) {
+            elUploadBatchNotice.classList.add("hidden");
+            markBatchItemsError(
+              batchItems,
+              "Koneksi terganggu saat meminta persetujuan PC."
+            );
+          }
+        }
+
+        function pollBatchApproval(batchId) {
+          if (state.authStatus !== "approved") return;
+
+          var hasWaiting = false;
+          for (var i = 0; i < state.queue.length; i++) {
+            if (
+              state.queue[i].batchId === batchId &&
+              state.queue[i].status === "waiting_approval"
+            ) {
+              hasWaiting = true;
+              break;
+            }
+          }
+          if (!hasWaiting) {
+            elUploadBatchNotice.classList.add("hidden");
+            return;
+          }
+
+          state.batchPollTimers[batchId] = setTimeout(async function () {
+            try {
+              var res = await fetch(
+                "/api/upload-batch?batch_id=" + encodeURIComponent(batchId),
+                {
+                  method: "GET",
+                  credentials: "same-origin",
+                  headers: { "X-Requested-With": "FastTransfer" }
+                }
+              );
+
+              if (res.status === 401 || res.status === 403) {
+                elUploadBatchNotice.classList.add("hidden");
+                handleAuthPayload(null, res.status);
+                return;
+              }
+
+              if (res.ok) {
+                var data = await res.json();
+                var batchStatus = String(
+                  (data && data.status) || "pending"
+                ).toLowerCase();
+                if (batchStatus === "approved") {
+                  approveBatchItems(batchId);
+                  return;
+                }
+                if (batchStatus === "rejected") {
+                  rejectBatchItems(batchId);
+                  return;
+                }
+              }
+              pollBatchApproval(batchId);
+            } catch (_) {
+              pollBatchApproval(batchId);
+            }
+          }, 1200);
+        }
+
+        function approveBatchItems(batchId) {
+          delete state.batchPollTimers[batchId];
+          elUploadBatchNotice.classList.add("hidden");
+
+          for (var i = 0; i < state.queue.length; i++) {
+            var item = state.queue[i];
+            if (item.batchId === batchId) {
+              item.batchApproved = true;
+              if (item.status === "waiting_approval") {
+                item.status = "queued";
+                updateQueueItemDom(item);
+              }
+            }
+          }
+          processUploadQueue();
+        }
+
+        function rejectBatchItems(batchId) {
+          delete state.batchPollTimers[batchId];
+          elUploadBatchNotice.classList.add("hidden");
+          elUploadErrorNotice.textContent = "PC menolak file masuk.";
+          elUploadErrorNotice.classList.remove("hidden");
+
+          for (var i = 0; i < state.queue.length; i++) {
+            var item = state.queue[i];
+            if (item.batchId === batchId && item.status === "waiting_approval") {
+              item.status = "error";
+              item.errorText = "Ditolak oleh PC.";
+              updateQueueItemDom(item);
+            }
+          }
+        }
+
+        function markBatchItemsError(batchItems, message) {
+          for (var i = 0; i < batchItems.length; i++) {
+            var item = batchItems[i];
+            if (item.status === "waiting_approval") {
+              item.status = "error";
+              item.errorText = message;
+              updateQueueItemDom(item);
+            }
+          }
+        }
+
+        async function handleSelectedFiles(fileList) {
+          if (!fileList || fileList.length === 0 || state.authStatus !== "approved") {
+            return;
+          }
+
+          elUploadErrorNotice.classList.add("hidden");
+          elUploadErrorNotice.textContent = "";
+
+          var ok = await refreshLatestStatusBeforeUpload();
+          if (!ok) return;
+
+          var batchId = generateId();
+          var needsApproval = state.autoAcceptUploads === false;
+          var batchItems = [];
+
+          for (var i = 0; i < fileList.length; i++) {
+            var file = fileList[i];
+            var relPath =
+              file.webkitRelativePath && file.webkitRelativePath.trim()
+                ? file.webkitRelativePath.trim()
+                : file.name;
+
+            var item = {
+              id: generateId(),
+              file: file,
+              name: relPath,
+              size: Number(file.size || 0),
+              batchId: batchId,
+              batchApproved: !needsApproval,
+              status: needsApproval ? "waiting_approval" : "queued",
+              uploadedBytes: 0,
+              speedBytesPerSec: 0,
+              errorText: "",
+              xhr: null
+            };
+            state.queue.push(item);
+            batchItems.push(item);
+            updateQueueItemDom(item);
+          }
+
+          if (needsApproval) {
+            requestBatchApproval(batchId, batchItems);
+          } else {
+            processUploadQueue();
+          }
+        }
+
+        function processUploadQueue() {
+          if (state.isUploading || state.authStatus !== "approved") return;
+
+          var nextItem = null;
+          for (var i = 0; i < state.queue.length; i++) {
+            var candidate = state.queue[i];
+            if (candidate.status === "queued" && candidate.batchApproved) {
+              nextItem = candidate;
+              break;
+            }
+          }
+
+          if (!nextItem) return;
+
+          state.isUploading = true;
+          nextItem.status = "uploading";
+          nextItem.uploadedBytes = 0;
+          nextItem.speedBytesPerSec = 0;
+          updateQueueItemDom(nextItem);
+
+          var xhr = new XMLHttpRequest();
+          nextItem.xhr = xhr;
+          state.activeXhr = xhr;
+
+          var lastSampleAt = Date.now();
+          var lastSampleBytes = 0;
+
+          xhr.open("POST", "/api/upload");
+          xhr.withCredentials = true;
+          xhr.setRequestHeader("X-FT-CSRF", state.csrfToken);
+          xhr.setRequestHeader("X-File-Name", encodeURIComponent(nextItem.name));
+          xhr.setRequestHeader("X-File-Size", String(nextItem.size));
+          xhr.setRequestHeader("X-Upload-Batch", nextItem.batchId);
+
+          xhr.upload.onprogress = function (evt) {
+            if (nextItem.status !== "uploading") return;
+            var loaded = evt.lengthComputable ? evt.loaded : evt.loaded || 0;
+            nextItem.uploadedBytes = Math.min(loaded, nextItem.size || loaded);
+
+            var now = Date.now();
+            var dt = (now - lastSampleAt) / 1000;
+            if (dt >= 0.35) {
+              var delta = nextItem.uploadedBytes - lastSampleBytes;
+              if (delta >= 0) {
+                nextItem.speedBytesPerSec = delta / dt;
+              }
+              lastSampleAt = now;
+              lastSampleBytes = nextItem.uploadedBytes;
+            }
+            updateQueueItemDom(nextItem);
+          };
+
+          function finishCurrent() {
+            nextItem.xhr = null;
+            state.activeXhr = null;
+            state.isUploading = false;
+            updateQueueItemDom(nextItem);
+            processUploadQueue();
+          }
+
+          xhr.onload = function () {
+            if (xhr.status >= 200 && xhr.status < 300) {
+              nextItem.status = "done";
+              nextItem.uploadedBytes = nextItem.size;
+              nextItem.speedBytesPerSec = 0;
+            } else {
+              nextItem.status = "error";
+              nextItem.speedBytesPerSec = 0;
+              nextItem.errorText = mapUploadError(xhr.status);
+            }
+            finishCurrent();
+          };
+
+          xhr.onerror = function () {
+            nextItem.status = "error";
+            nextItem.speedBytesPerSec = 0;
+            nextItem.errorText = mapUploadError(0);
+            finishCurrent();
+          };
+
+          xhr.onabort = function () {
+            nextItem.status = "cancelled";
+            nextItem.speedBytesPerSec = 0;
+            nextItem.errorText = "Pengiriman dibatalkan.";
+            finishCurrent();
+          };
+
+          try {
+            xhr.send(nextItem.file);
+          } catch (_) {
+            nextItem.status = "error";
+            nextItem.errorText = "Perangkat tidak mengizinkan membaca file ini.";
+            finishCurrent();
+          }
+        }
+
+        elTabDownload.addEventListener("click", function () {
+          switchTab("download");
+        });
+
+        elTabUpload.addEventListener("click", function () {
+          switchTab("upload");
+        });
+
+        elBtnRefresh.addEventListener("click", function () {
+          loadManifest();
+        });
+
+        elBtnPickFiles.addEventListener("click", function () {
+          elInputFiles.click();
+        });
+
+        elInputFiles.addEventListener("change", function () {
+          var files = elInputFiles.files ? Array.prototype.slice.call(elInputFiles.files) : [];
+          elInputFiles.value = "";
+          handleSelectedFiles(files);
+        });
+
+        elBtnPickFolder.addEventListener("click", function () {
+          elInputFolder.click();
+        });
+
+        elInputFolder.addEventListener("change", function () {
+          var files = elInputFolder.files ? Array.prototype.slice.call(elInputFolder.files) : [];
+          elInputFolder.value = "";
+          handleSelectedFiles(files);
+        });
+
+        elBtnClearDone.addEventListener("click", function () {
+          clearCompletedItems();
+        });
+
+        setupFolderButton();
+        bootstrapAuth();
+      })();
+    </script>
+  </body>
+</html>

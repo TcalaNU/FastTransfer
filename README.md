@@ -15,7 +15,8 @@ Dibuat dengan backend **Rust + Tokio** dan UI ringan **Tauri v2**, fokus ke thro
 - **Pause, Resume & Disconnect Recovery:**
   - *Soft Pause* menjeda transfer dua arah sambil menjaga koneksi tetap hidup (`Heartbeat`).
   - *Hard Resume* menyimpan checkpoint terotentikasi di AppData lokal dan memverifikasi blok ekor `O(1)` tanpa membaca ulang seluruh file multi-GB dari awal.
-- **Native Drag-and-Drop:** Mendukung file tunggal, multi-file, folder bersarang (termasuk sub-folder kosong) dengan struktur path relatif.
+- **Startup Mode Picker & Native Drag-and-Drop:** Halaman awal memungkinkan pilihan langsung mode **Kirim File** atau **Terima File** (dapat diganti kapan saja lewat tab header). Mendukung file tunggal, multi-file, folder bersarang (termasuk sub-folder kosong) dengan struktur path relatif.
+- **Mode HP (Browser & QR Code):** Kirim dan terima file langsung lewat browser Android/iOS dengan scan QR Code offline tanpa install APK di HP, dilengkapi persetujuan 1 klik di PC, streaming tanpa membebani RAM, dan unduhan langsung per file.
 - **Windows NSIS Installer:** Otomatis mendaftarkan aturan Windows Defender Firewall (`FastTransfer.exe`, profil `Domain`/`Private`) secara idempotent untuk upgrade langsung tanpa uninstall.
 
 ---
@@ -34,15 +35,15 @@ npm run icons
 # 3. Jalankan mode development
 npm run tauri dev
 
-# 5. Jalankan unit & integration tests + Clippy lint
+# 4. Jalankan unit & integration tests + Clippy lint
 npm test
 npm run lint
 
-# 6. Build installer Windows (NSIS)
+# 5. Build installer Windows (NSIS)
 npm run tauri build
 ```
 
-Hasil installer NSIS akan tersedia di `src-tauri/target/release/bundle/nsis/`.
+Hasil installer NSIS (`FastTransfer_0.2.4_x64-setup.exe`) akan tersedia di `src-tauri/target/release/bundle/nsis/`.
 
 ---
 

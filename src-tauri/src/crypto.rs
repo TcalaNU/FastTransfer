@@ -5,7 +5,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rcgen::{CertificateParams, KeyPair, PKCS_ED25519};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -21,12 +21,14 @@ use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{
     ClientConfig, DigitallySignedStruct, DistinguishedName, ServerConfig, SignatureScheme,
 };
-
-#[allow(deprecated)]
-fn ring_provider() -> CryptoProvider {
-    default_provider()
-}
 use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+static RING_PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+
+fn ring_provider() -> &'static Arc<CryptoProvider> {
+    #[allow(deprecated)]
+    RING_PROVIDER.get_or_init(|| Arc::new(default_provider()))
+}
 
 const APP_DATA_DIR_NAME: &str = "com.fasttransfer.app";
 const IDENTITY_FILE_NAME: &str = "identity.key";
@@ -45,6 +47,7 @@ pub struct DeviceIdentity {
     pub pubkey_hex: String,
     pub store_key: [u8; 32],
     pub data_dir: PathBuf,
+    pub ephemeral_data_dir: bool,
     pkcs8_der: Vec<u8>,
     key_pair: Arc<Ed25519KeyPair>,
     cert_der: CertificateDer<'static>,
@@ -57,6 +60,7 @@ impl std::fmt::Debug for DeviceIdentity {
             .field("device_id", &self.device_id)
             .field("pubkey_hex", &self.pubkey_hex)
             .field("data_dir", &self.data_dir)
+            .field("ephemeral_data_dir", &self.ephemeral_data_dir)
             .finish()
     }
 }
@@ -80,7 +84,13 @@ impl DeviceIdentity {
             let id_path = base_dir.join(IDENTITY_FILE_NAME);
             let pkcs8_der = load_or_generate_pkcs8(&id_path)?;
             let store_key = load_or_generate_store_key(&base_dir.join(STORE_KEY_FILE_NAME))?;
-            Self::from_pkcs8(pkcs8_der, store_key, base_dir, Some(Arc::new(lock_file)))
+            Self::from_pkcs8(
+                pkcs8_der,
+                store_key,
+                base_dir,
+                false,
+                Some(Arc::new(lock_file)),
+            )
         } else {
             let rng = SystemRandom::new();
             let doc = Ed25519KeyPair::generate_pkcs8(&rng)
@@ -95,7 +105,7 @@ impl DeviceIdentity {
                     temp_dir.display()
                 )
             })?;
-            Self::from_pkcs8(doc.as_ref().to_vec(), store_key, temp_dir, None)
+            Self::from_pkcs8(doc.as_ref().to_vec(), store_key, temp_dir, true, None)
         }
     }
 
@@ -103,6 +113,7 @@ impl DeviceIdentity {
         pkcs8_der: Vec<u8>,
         store_key: [u8; 32],
         data_dir: PathBuf,
+        ephemeral_data_dir: bool,
         instance_lock: Option<Arc<File>>,
     ) -> Result<Self, String> {
         let key_pair = Ed25519KeyPair::from_pkcs8(&pkcs8_der)
@@ -138,6 +149,7 @@ impl DeviceIdentity {
             pubkey_hex,
             store_key,
             data_dir,
+            ephemeral_data_dir,
             pkcs8_der,
             key_pair: Arc::new(key_pair),
             cert_der,
@@ -145,8 +157,10 @@ impl DeviceIdentity {
         })
     }
 
-    pub fn fingerprint_short(&self) -> String {
-        self.device_id.chars().take(12).collect()
+    pub fn cleanup_ephemeral_dir(&self) {
+        if self.ephemeral_data_dir {
+            let _ = std::fs::remove_dir_all(&self.data_dir);
+        }
     }
 
     pub fn sign(&self, msg: &[u8]) -> [u8; 64] {
@@ -157,7 +171,7 @@ impl DeviceIdentity {
     }
 
     pub fn build_tls_acceptor(&self) -> Result<TlsAcceptor, String> {
-        let provider = Arc::new(ring_provider());
+        let provider = Arc::clone(ring_provider());
         let client_verifier = Arc::new(Ed25519ClientVerifier);
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.pkcs8_der.clone()));
         let config = ServerConfig::builder_with_provider(provider)
@@ -169,11 +183,8 @@ impl DeviceIdentity {
         Ok(TlsAcceptor::from(Arc::new(config)))
     }
 
-    pub fn build_tls_connector(
-        &self,
-        expected_pubkey: Option<[u8; 32]>,
-    ) -> Result<TlsConnector, String> {
-        let provider = Arc::new(ring_provider());
+    pub fn build_tls_connector(&self, expected_pubkey: [u8; 32]) -> Result<TlsConnector, String> {
+        let provider = Arc::clone(ring_provider());
         let server_verifier = Arc::new(Ed25519ServerVerifier { expected_pubkey });
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.pkcs8_der.clone()));
         let config = ClientConfig::builder_with_provider(provider)
@@ -209,9 +220,45 @@ pub fn random_bytes_32() -> Result<[u8; 32], String> {
     Ok(out)
 }
 
-pub fn random_token_hex() -> Result<String, String> {
-    let bytes = random_bytes_32()?;
+pub fn random_token_hex_bytes(num_bytes: usize) -> Result<String, String> {
+    if num_bytes == 0 {
+        return Err("Token byte length must be greater than zero".to_string());
+    }
+    let rng = SystemRandom::new();
+    let mut bytes = vec![0u8; num_bytes];
+    rng.fill(&mut bytes)
+        .map_err(|_| format!("CSPRNG failure generating {num_bytes} random bytes"))?;
     Ok(bytes_to_hex(&bytes))
+}
+
+pub fn random_token_hex() -> Result<String, String> {
+    random_token_hex_bytes(32)
+}
+
+pub fn generate_qr_svg_data_url(text: &str) -> Result<String, String> {
+    use std::fmt::Write as _;
+
+    const QUIET_ZONE: usize = 4;
+    let code = qrcode::QrCode::with_error_correction_level(text.as_bytes(), qrcode::EcLevel::M)
+        .map_err(|e| format!("Failed to encode QR code: {e}"))?;
+    let width = code.width();
+    let total = width + QUIET_ZONE * 2;
+    let colors = code.to_colors();
+
+    let mut path_d = String::with_capacity(colors.len() * 12);
+    for (idx, color) in colors.into_iter().enumerate() {
+        if matches!(color, qrcode::Color::Dark) {
+            let x = (idx % width) + QUIET_ZONE;
+            let y = (idx / width) + QUIET_ZONE;
+            let _ = write!(path_d, "M{x} {y}h1v1h-1z");
+        }
+    }
+
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {total} {total}" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="#ffffff"/><path fill="#0f172a" d="{path_d}"/></svg>"##
+    );
+    let encoded = percent_encoding::utf8_percent_encode(&svg, percent_encoding::NON_ALPHANUMERIC);
+    Ok(format!("data:image/svg+xml;charset=utf-8,{encoded}"))
 }
 
 pub fn tls_server_name() -> ServerName<'static> {
@@ -288,7 +335,7 @@ fn hex_nibble(b: u8) -> Result<u8, String> {
 
 #[derive(Debug)]
 struct Ed25519ServerVerifier {
-    expected_pubkey: Option<[u8; 32]>,
+    expected_pubkey: [u8; 32],
 }
 
 impl ServerCertVerifier for Ed25519ServerVerifier {
@@ -308,12 +355,10 @@ impl ServerCertVerifier for Ed25519ServerVerifier {
         let actual_pk = extract_ed25519_pubkey_from_cert(end_entity).map_err(|_| {
             rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
         })?;
-        if let Some(expected) = self.expected_pubkey {
-            if !constant_time_eq(&actual_pk, &expected) {
-                return Err(rustls::Error::InvalidCertificate(
-                    rustls::CertificateError::NotValidForName,
-                ));
-            }
+        if !constant_time_eq(&actual_pk, &self.expected_pubkey) {
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidForName,
+            ));
         }
         Ok(ServerCertVerified::assertion())
     }
@@ -519,6 +564,10 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+pub fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    constant_time_eq(a, b)
+}
+
 // ---------------------------------------------------------------------------
 // Key Persistence Helpers
 // ---------------------------------------------------------------------------
@@ -533,10 +582,10 @@ fn resolve_app_data_dir() -> Result<PathBuf, String> {
 
     #[cfg(windows)]
     {
-        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
             return Ok(PathBuf::from(local_app_data).join(APP_DATA_DIR_NAME));
         }
-        if let Some(profile) = std::env::var_os("USERPROFILE") {
+        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
             return Ok(PathBuf::from(profile)
                 .join("AppData")
                 .join("Local")
@@ -546,10 +595,10 @@ fn resolve_app_data_dir() -> Result<PathBuf, String> {
 
     #[cfg(not(windows))]
     {
-        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
             return Ok(PathBuf::from(xdg).join(APP_DATA_DIR_NAME));
         }
-        if let Some(home) = std::env::var_os("HOME") {
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
             return Ok(PathBuf::from(home)
                 .join(".local")
                 .join("share")
@@ -557,7 +606,7 @@ fn resolve_app_data_dir() -> Result<PathBuf, String> {
         }
     }
 
-    Ok(std::env::temp_dir().join(APP_DATA_DIR_NAME))
+    Err("Cannot determine local app data directory for persistent device identity".to_string())
 }
 
 fn try_acquire_instance_lock(lock_path: &Path) -> Option<File> {
@@ -669,7 +718,7 @@ mod tests {
         });
 
         // Wrong pinned key must fail handshake
-        let wrong_connector = id_a.build_tls_connector(Some(id_a.pubkey)).unwrap();
+        let wrong_connector = id_a.build_tls_connector(id_a.pubkey).unwrap();
         let tcp_wrong = TcpStream::connect(addr).await.unwrap();
         assert!(wrong_connector
             .connect(tls_server_name(), tcp_wrong)
@@ -692,7 +741,7 @@ mod tests {
             pk
         });
 
-        let ok_connector = id_a.build_tls_connector(Some(id_b.pubkey)).unwrap();
+        let ok_connector = id_a.build_tls_connector(id_b.pubkey).unwrap();
         let tcp_ok = TcpStream::connect(addr2).await.unwrap();
         let mut tls_ok = ok_connector.connect(tls_server_name(), tcp_ok).await.unwrap();
         tls_ok.write_all(b"FTV3").await.unwrap();
@@ -704,5 +753,59 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn second_instance_uses_ephemeral_dir_and_cleans_up() {
+        let dir = std::env::temp_dir().join(format!("ft-test-ephem-{}", uuid::Uuid::new_v4()));
+        let first = DeviceIdentity::load_or_create_in(dir.clone()).unwrap();
+        assert!(!first.ephemeral_data_dir);
+        assert_eq!(first.data_dir, dir);
+
+        let second = DeviceIdentity::load_or_create_in(dir.clone()).unwrap();
+        assert!(second.ephemeral_data_dir);
+        assert_ne!(second.data_dir, dir);
+        assert_ne!(second.device_id, first.device_id);
+        assert!(second.data_dir.exists());
+
+        second.cleanup_ephemeral_dir();
+        assert!(!second.data_dir.exists());
+        assert!(first.data_dir.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn random_token_and_constant_time_eq_helpers() {
+        assert!(random_token_hex_bytes(0).is_err());
+
+        let tok16 = random_token_hex_bytes(16).unwrap();
+        assert_eq!(tok16.len(), 32);
+        assert!(tok16
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+
+        let tok32 = random_token_hex().unwrap();
+        assert_eq!(tok32.len(), 64);
+        assert_ne!(tok16, tok32);
+
+        assert!(constant_time_eq_bytes(b"token-abc", b"token-abc"));
+        assert!(!constant_time_eq_bytes(b"token-abc", b"token-abd"));
+        assert!(!constant_time_eq_bytes(b"token-abc", b"token-ab"));
+    }
+
+    #[test]
+    fn qr_svg_data_url_encodes_inline_svg() {
+        let data_url = generate_qr_svg_data_url("http://192.168.1.10:45890/#t=abc").unwrap();
+        let prefix = "data:image/svg+xml;charset=utf-8,";
+        assert!(data_url.starts_with(prefix));
+
+        let decoded = percent_encoding::percent_decode_str(&data_url[prefix.len()..])
+            .decode_utf8()
+            .unwrap();
+        assert!(decoded.starts_with("<svg "));
+        assert!(decoded.contains(r#"shape-rendering="crispEdges""#));
+        assert!(decoded.contains(r##"<rect width="100%" height="100%" fill="#ffffff"/>"##));
+        assert!(decoded.contains(r##"<path fill="#0f172a" d="M"##));
     }
 }

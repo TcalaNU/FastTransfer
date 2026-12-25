@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -24,15 +25,39 @@ use super::fs_ops::{connect_tuned_tls, BlockDigestAccumulator};
 use super::{
     spawn_frame_reader, write_frame_timeout, ControlState, ProgressTracker, TlsWriteHalf,
     TransferCompletedEvent, TransferDirection, TransferErrorEvent, TransferEventSink,
-    TransferManager, TransferStatus, CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, HEARTBEAT_INTERVAL,
-    IDLE_READ_TIMEOUT, PENDING_OFFER_TIMEOUT, RECONNECT_BACKOFF_SECS,
+    TransferManager, TransferStatus, CONNECT_TIMEOUT, DATA_WRITE_TIMEOUT, HANDSHAKE_TIMEOUT,
+    HEARTBEAT_INTERVAL, IDLE_READ_TIMEOUT, PENDING_OFFER_TIMEOUT, RECONNECT_BACKOFF_SECS,
 };
+
+const VERIFY_ERR_DRAIN_WAIT: Duration = Duration::from_millis(150);
 
 enum SendFileOutcome {
     Completed,
     Disconnected,
     Cancelled,
     FatalError(String),
+}
+
+enum DataWriteOutcome {
+    Ok,
+    Cancelled,
+    Failed(String),
+}
+
+enum ControlFrameEffect {
+    Continue,
+    ResetVerifyDeadline,
+    VerifyOk(u32),
+    VerifyErr(String),
+    Outcome(SendFileOutcome),
+}
+
+enum ResumePrep {
+    AlreadyCompleted([u8; 32]),
+    Stream {
+        acc: Box<BlockDigestAccumulator>,
+        offset: u64,
+    },
 }
 
 enum ReconnectOutcome {
@@ -57,7 +82,7 @@ pub(super) async fn run_sender_session(
     peer_id: String,
     peers: Arc<RwLock<HashMap<String, PeerEntry>>>,
     mut target_addr: SocketAddr,
-    expected_pubkey: Option<[u8; 32]>,
+    expected_pubkey: [u8; 32],
     peer_name: String,
     files: Vec<(PathBuf, FileManifestEntry)>,
     empty_dirs: Vec<String>,
@@ -67,6 +92,7 @@ pub(super) async fn run_sender_session(
     resume_notify: Arc<Notify>,
     sink: Arc<dyn TransferEventSink>,
 ) {
+    let _task_guard = manager.acquire_active_task();
     let total_files = files.len() as u32;
     let first_name: String = files
         .first()
@@ -78,35 +104,58 @@ pub(super) async fn run_sender_session(
         ProgressTracker::new(&session_id, "send", &peer_name, total_files, total_bytes);
     progress.emit_forced(&sink, &first_name, 0, 0, TransferStatus::Pending);
 
-    // Connect TCP + mutual TLS 1.3
-    let (stream, pinned_pubkey) = match tokio::time::timeout(
-        CONNECT_TIMEOUT,
-        connect_tuned_tls(target_addr, &manager.identity, expected_pubkey),
-    )
-    .await
-    {
-        Ok(Ok(res)) => res,
-        Ok(Err(e)) => {
-            progress.emit_forced(&sink, &first_name, 0, 0, TransferStatus::Error);
-            sink.on_error(TransferErrorEvent {
-                session_id: session_id.clone(),
-                direction: "send".to_string(),
-                message: format!("Failed to connect to {peer_name} ({target_addr}): {e}"),
-                is_rejection: false,
-            });
-            manager.cleanup_control(&session_id, TransferDirection::Send).await;
-            return;
-        }
-        Err(_) => {
-            progress.emit_forced(&sink, &first_name, 0, 0, TransferStatus::Error);
-            sink.on_error(TransferErrorEvent {
-                session_id: session_id.clone(),
-                direction: "send".to_string(),
-                message: format!("Timed out connecting to {peer_name} ({target_addr})"),
-                is_rejection: false,
-            });
-            manager.cleanup_control(&session_id, TransferDirection::Send).await;
-            return;
+    if *ctrl_rx.borrow_and_update() == ControlState::Cancelled {
+        progress.emit_forced(&sink, &first_name, 0, 0, TransferStatus::Cancelled);
+        manager.cleanup_control(&session_id, TransferDirection::Send).await;
+        return;
+    }
+
+    // Connect TCP + mutual TLS 1.3 with cancellation monitoring
+    let pinned_pubkey = expected_pubkey;
+    let stream = {
+        let connect_fut = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            connect_tuned_tls(target_addr, &manager.identity, expected_pubkey),
+        );
+        tokio::pin!(connect_fut);
+        loop {
+            tokio::select! {
+                biased;
+                changed = ctrl_rx.changed() => {
+                    if changed.is_err() || *ctrl_rx.borrow_and_update() == ControlState::Cancelled {
+                        progress.emit_forced(&sink, &first_name, 0, 0, TransferStatus::Cancelled);
+                        manager.cleanup_control(&session_id, TransferDirection::Send).await;
+                        return;
+                    }
+                }
+                res = &mut connect_fut => {
+                    match res {
+                        Ok(Ok(s)) => break s,
+                        Ok(Err(e)) => {
+                            progress.emit_forced(&sink, &first_name, 0, 0, TransferStatus::Error);
+                            sink.on_error(TransferErrorEvent {
+                                session_id: session_id.clone(),
+                                direction: "send".to_string(),
+                                message: format!("Failed to connect to {peer_name} ({target_addr}): {e}"),
+                                is_rejection: false,
+                            });
+                            manager.cleanup_control(&session_id, TransferDirection::Send).await;
+                            return;
+                        }
+                        Err(_) => {
+                            progress.emit_forced(&sink, &first_name, 0, 0, TransferStatus::Error);
+                            sink.on_error(TransferErrorEvent {
+                                session_id: session_id.clone(),
+                                direction: "send".to_string(),
+                                message: format!("Timed out connecting to {peer_name} ({target_addr})"),
+                                is_rejection: false,
+                            });
+                            manager.cleanup_control(&session_id, TransferDirection::Send).await;
+                            return;
+                        }
+                    }
+                }
+            }
         }
     };
 
@@ -127,17 +176,27 @@ pub(super) async fn run_sender_session(
         empty_dirs,
     });
 
-    if let Err(e) = write_frame(&mut write_half, &offer).await {
-        reader_handle.abort();
-        progress.emit_forced(&sink, &first_name, 0, 0, TransferStatus::Error);
-        sink.on_error(TransferErrorEvent {
-            session_id: session_id.clone(),
-            direction: "send".to_string(),
-            message: format!("Failed to send transfer offer: {e}"),
-            is_rejection: false,
-        });
-        manager.cleanup_control(&session_id, TransferDirection::Send).await;
-        return;
+    match write_data_with_cancel(write_frame(&mut write_half, &offer), &mut ctrl_rx).await {
+        DataWriteOutcome::Ok => {}
+        DataWriteOutcome::Cancelled => {
+            reader_handle.abort();
+            let _ = write_half.shutdown().await;
+            progress.emit_forced(&sink, &first_name, 0, 0, TransferStatus::Cancelled);
+            manager.cleanup_control(&session_id, TransferDirection::Send).await;
+            return;
+        }
+        DataWriteOutcome::Failed(e) => {
+            reader_handle.abort();
+            progress.emit_forced(&sink, &first_name, 0, 0, TransferStatus::Error);
+            sink.on_error(TransferErrorEvent {
+                session_id: session_id.clone(),
+                direction: "send".to_string(),
+                message: format!("Failed to send transfer offer: {e}"),
+                is_rejection: false,
+            });
+            manager.cleanup_control(&session_id, TransferDirection::Send).await;
+            return;
+        }
     }
 
     let mut hb_ticker = tokio::time::interval(HEARTBEAT_INTERVAL);
@@ -264,6 +323,7 @@ pub(super) async fn run_sender_session(
     let mut completed_bytes: u64 = 0;
     let mut resume_state_opt: Option<(u64, Option<[u8; 32]>)> = None;
     let mut file_block_hashes: Vec<[u8; 32]> = Vec::new();
+    let mut last_sent_file_root: Option<(u32, [u8; 32])> = None;
     let mut remote_paused = false;
 
     while file_idx < files.len() {
@@ -276,6 +336,7 @@ pub(super) async fn run_sender_session(
             completed_bytes,
             resume_state_opt.take(),
             &mut file_block_hashes,
+            &mut last_sent_file_root,
             &mut remote_paused,
             &mut write_half,
             &mut frame_rx,
@@ -290,6 +351,7 @@ pub(super) async fn run_sender_session(
             SendFileOutcome::Completed => {
                 completed_bytes = completed_bytes.saturating_add(entry.size);
                 file_block_hashes.clear();
+                last_sent_file_root = None;
                 file_idx += 1;
                 if file_idx < files.len() {
                     progress.maybe_emit(
@@ -435,6 +497,365 @@ pub(super) async fn run_sender_session(
     manager.cleanup_control(&session_id, TransferDirection::Send).await;
 }
 
+fn handle_control_frame(
+    frame_res: Option<Result<Frame, ProtocolError>>,
+    session_id: &str,
+    remote_paused: &mut bool,
+) -> ControlFrameEffect {
+    match frame_res {
+        Some(Ok(Frame::VerifyOk { file_index })) => ControlFrameEffect::VerifyOk(file_index),
+        Some(Ok(Frame::VerifyErr { message, .. })) => ControlFrameEffect::VerifyErr(message),
+        Some(Ok(Frame::Cancel { session_id: sid, .. })) if sid == session_id => {
+            ControlFrameEffect::Outcome(SendFileOutcome::Cancelled)
+        }
+        Some(Ok(Frame::Pause { session_id: sid })) if sid == session_id => {
+            *remote_paused = true;
+            ControlFrameEffect::ResetVerifyDeadline
+        }
+        Some(Ok(Frame::Unpause { session_id: sid })) if sid == session_id => {
+            *remote_paused = false;
+            ControlFrameEffect::ResetVerifyDeadline
+        }
+        Some(Ok(Frame::ResumeAck { .. })) => {
+            *remote_paused = false;
+            ControlFrameEffect::ResetVerifyDeadline
+        }
+        Some(Ok(Frame::Heartbeat { .. })) => ControlFrameEffect::ResetVerifyDeadline,
+        Some(Ok(_)) => ControlFrameEffect::Continue,
+        Some(Err(ProtocolError::Io(_))) | None => {
+            ControlFrameEffect::Outcome(SendFileOutcome::Disconnected)
+        }
+        Some(Err(proto_err)) => ControlFrameEffect::Outcome(SendFileOutcome::FatalError(format!(
+            "Protocol error: {proto_err}"
+        ))),
+    }
+}
+
+async fn write_data_with_cancel<F>(
+    write_fut: F,
+    ctrl_rx: &mut watch::Receiver<ControlState>,
+) -> DataWriteOutcome
+where
+    F: std::future::Future<Output = Result<(), ProtocolError>>,
+{
+    if *ctrl_rx.borrow_and_update() == ControlState::Cancelled {
+        return DataWriteOutcome::Cancelled;
+    }
+    let timed = tokio::time::timeout(DATA_WRITE_TIMEOUT, write_fut);
+    tokio::pin!(timed);
+    loop {
+        tokio::select! {
+            biased;
+            changed = ctrl_rx.changed() => {
+                if changed.is_err() || *ctrl_rx.borrow_and_update() == ControlState::Cancelled {
+                    return DataWriteOutcome::Cancelled;
+                }
+            }
+            res = &mut timed => {
+                return match res {
+                    Ok(Ok(())) => DataWriteOutcome::Ok,
+                    Ok(Err(e)) => DataWriteOutcome::Failed(e.to_string()),
+                    Err(_) => DataWriteOutcome::Failed("data write timed out".to_string()),
+                };
+            }
+        }
+    }
+}
+
+async fn drain_frame_error_or_disconnect(
+    frame_rx: &mut mpsc::Receiver<Result<Frame, ProtocolError>>,
+    session_id: &str,
+) -> SendFileOutcome {
+    loop {
+        match frame_rx.try_recv() {
+            Ok(Ok(Frame::VerifyErr { message, .. })) => {
+                return SendFileOutcome::FatalError(message);
+            }
+            Ok(Ok(Frame::Cancel { session_id: sid, .. })) if sid == session_id => {
+                return SendFileOutcome::Cancelled;
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(ProtocolError::Io(_))) | Err(mpsc::error::TryRecvError::Disconnected) => {
+                return SendFileOutcome::Disconnected;
+            }
+            Ok(Err(proto_err)) => {
+                return SendFileOutcome::FatalError(format!("Protocol error: {proto_err}"));
+            }
+            Err(mpsc::error::TryRecvError::Empty) => break,
+        }
+    }
+
+    let deadline = tokio::time::Instant::now() + VERIFY_ERR_DRAIN_WAIT;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return SendFileOutcome::Disconnected;
+        }
+        match tokio::time::timeout(remaining, frame_rx.recv()).await {
+            Ok(Some(Ok(Frame::VerifyErr { message, .. }))) => {
+                return SendFileOutcome::FatalError(message);
+            }
+            Ok(Some(Ok(Frame::Cancel { session_id: sid, .. }))) if sid == session_id => {
+                return SendFileOutcome::Cancelled;
+            }
+            Ok(Some(Ok(_))) => continue,
+            Ok(Some(Err(ProtocolError::Io(_)))) | Ok(None) | Err(_) => {
+                return SendFileOutcome::Disconnected;
+            }
+            Ok(Some(Err(proto_err))) => {
+                return SendFileOutcome::FatalError(format!("Protocol error: {proto_err}"));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn wait_while_paused(
+    session_id: &str,
+    entry: &FileManifestEntry,
+    bytes_transferred: u64,
+    remote_paused: &mut bool,
+    write_half: &mut TlsWriteHalf,
+    frame_rx: &mut mpsc::Receiver<Result<Frame, ProtocolError>>,
+    ctrl_rx: &mut watch::Receiver<ControlState>,
+    progress: &mut ProgressTracker,
+    sink: &Arc<dyn TransferEventSink>,
+) -> Result<(), SendFileOutcome> {
+    loop {
+        match frame_rx.try_recv() {
+            Ok(frame_res) => match handle_control_frame(Some(frame_res), session_id, remote_paused) {
+                ControlFrameEffect::Outcome(o) => return Err(o),
+                ControlFrameEffect::VerifyErr(msg) => return Err(SendFileOutcome::FatalError(msg)),
+                ControlFrameEffect::Continue
+                | ControlFrameEffect::ResetVerifyDeadline
+                | ControlFrameEffect::VerifyOk(_) => {}
+            },
+            Err(mpsc::error::TryRecvError::Empty) => break,
+            Err(mpsc::error::TryRecvError::Disconnected) => return Err(SendFileOutcome::Disconnected),
+        }
+    }
+
+    let initial_state = *ctrl_rx.borrow_and_update();
+    if initial_state == ControlState::Cancelled {
+        let _ = write_frame_timeout(
+            write_half,
+            &Frame::Cancel {
+                session_id: session_id.to_string(),
+                reason: "Cancelled by sender".to_string(),
+            },
+        )
+        .await;
+        return Err(SendFileOutcome::Cancelled);
+    }
+    if initial_state != ControlState::Paused && !*remote_paused {
+        return Ok(());
+    }
+
+    let mut sent_local_pause_frame = false;
+    let mut emitted_paused_by: Option<&'static str> = None;
+    let mut hb_ticker = tokio::time::interval_at(
+        tokio::time::Instant::now() + HEARTBEAT_INTERVAL,
+        HEARTBEAT_INTERVAL,
+    );
+    hb_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        let st = *ctrl_rx.borrow_and_update();
+        if st == ControlState::Cancelled {
+            let _ = write_frame_timeout(
+                write_half,
+                &Frame::Cancel {
+                    session_id: session_id.to_string(),
+                    reason: "Cancelled by sender".to_string(),
+                },
+            )
+            .await;
+            return Err(SendFileOutcome::Cancelled);
+        }
+
+        if st == ControlState::Paused && !sent_local_pause_frame {
+            if write_frame_timeout(
+                write_half,
+                &Frame::Pause {
+                    session_id: session_id.to_string(),
+                },
+            )
+            .await
+            .is_err()
+            {
+                return Err(SendFileOutcome::Disconnected);
+            }
+            sent_local_pause_frame = true;
+        } else if st == ControlState::Running && sent_local_pause_frame {
+            if write_frame_timeout(
+                write_half,
+                &Frame::Unpause {
+                    session_id: session_id.to_string(),
+                },
+            )
+            .await
+            .is_err()
+            {
+                return Err(SendFileOutcome::Disconnected);
+            }
+            sent_local_pause_frame = false;
+        }
+
+        if st != ControlState::Paused && !*remote_paused {
+            break;
+        }
+
+        let desired_paused_by = if st == ControlState::Paused {
+            Some("local")
+        } else {
+            Some("remote")
+        };
+        if desired_paused_by != emitted_paused_by {
+            progress.reset_speed_window();
+            progress.emit_forced_with_pause(
+                sink,
+                &entry.relative_path,
+                entry.index,
+                bytes_transferred,
+                TransferStatus::Paused,
+                desired_paused_by,
+            );
+            emitted_paused_by = desired_paused_by;
+        }
+
+        tokio::select! {
+            biased;
+            changed = ctrl_rx.changed() => {
+                if changed.is_err() {
+                    return Err(SendFileOutcome::Cancelled);
+                }
+            }
+            _ = hb_ticker.tick() => {
+                if write_frame_timeout(
+                    write_half,
+                    &Frame::Heartbeat {
+                        session_id: session_id.to_string(),
+                    },
+                )
+                .await
+                .is_err()
+                {
+                    return Err(SendFileOutcome::Disconnected);
+                }
+            }
+            maybe_frame = frame_rx.recv() => {
+                match handle_control_frame(maybe_frame, session_id, remote_paused) {
+                    ControlFrameEffect::Outcome(o) => return Err(o),
+                    ControlFrameEffect::VerifyErr(msg) => return Err(SendFileOutcome::FatalError(msg)),
+                    ControlFrameEffect::Continue
+                    | ControlFrameEffect::ResetVerifyDeadline
+                    | ControlFrameEffect::VerifyOk(_) => {}
+                }
+            }
+        }
+    }
+
+    progress.reset_speed_window();
+    progress.emit_forced(
+        sink,
+        &entry.relative_path,
+        entry.index,
+        bytes_transferred,
+        TransferStatus::Transferring,
+    );
+    Ok(())
+}
+
+async fn compute_file_block_root_cancellable(
+    local_path: &Path,
+    expected_size: u64,
+    ctrl_rx: &mut watch::Receiver<ControlState>,
+) -> Result<[u8; 32], SendFileOutcome> {
+    if *ctrl_rx.borrow_and_update() == ControlState::Cancelled {
+        return Err(SendFileOutcome::Cancelled);
+    }
+    let path = super::fs_ops::to_long_path(local_path);
+    let display_path = local_path.display().to_string();
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled_bg = Arc::clone(&cancelled);
+
+    let mut handle = tokio::task::spawn_blocking(move || -> Result<[u8; 32], String> {
+        use std::io::Read;
+        let mut f = std::fs::File::open(&path)
+            .map_err(|e| format!("Failed to open '{display_path}': {e}"))?;
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut block_hashes: Vec<[u8; 32]> = Vec::new();
+        let mut block_index: u64 = 0;
+        let mut bytes_in_block: usize = 0;
+        let mut hasher = crate::crypto::new_block_hasher(0);
+        let mut total_read: u64 = 0;
+
+        loop {
+            if cancelled_bg.load(Ordering::Relaxed) {
+                return Err("cancelled".to_string());
+            }
+            let space = BLOCK_SIZE - bytes_in_block;
+            let to_read = buf.len().min(space);
+            let n = match f.read(&mut buf[..to_read]) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("Failed reading '{display_path}': {e}")),
+            };
+            hasher.update(&buf[..n]);
+            bytes_in_block += n;
+            total_read = total_read.saturating_add(n as u64);
+            if bytes_in_block == BLOCK_SIZE {
+                block_hashes.push(*hasher.finalize().as_bytes());
+                block_index += 1;
+                bytes_in_block = 0;
+                hasher = crate::crypto::new_block_hasher(block_index);
+            }
+        }
+
+        if total_read != expected_size {
+            return Err(format!(
+                "Source file '{display_path}' size changed during resume verification"
+            ));
+        }
+        if bytes_in_block > 0 {
+            block_hashes.push(*hasher.finalize().as_bytes());
+        }
+        Ok(crate::crypto::compute_file_block_root(
+            expected_size,
+            BLOCK_SIZE as u32,
+            &block_hashes,
+        ))
+    });
+
+    loop {
+        tokio::select! {
+            biased;
+            changed = ctrl_rx.changed() => {
+                if changed.is_err() || *ctrl_rx.borrow_and_update() == ControlState::Cancelled {
+                    cancelled.store(true, Ordering::Relaxed);
+                    return Err(SendFileOutcome::Cancelled);
+                }
+            }
+            res = &mut handle => {
+                return match res {
+                    Ok(Ok(root)) => Ok(root),
+                    Ok(Err(msg)) => {
+                        if cancelled.load(Ordering::Relaxed) {
+                            Err(SendFileOutcome::Cancelled)
+                        } else {
+                            Err(SendFileOutcome::FatalError(msg))
+                        }
+                    }
+                    Err(e) => Err(SendFileOutcome::FatalError(format!(
+                        "Block-Root computation task panicked: {e}"
+                    ))),
+                };
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_single_file(
     session_id: &str,
@@ -443,6 +864,7 @@ async fn send_single_file(
     completed_bytes: u64,
     resume_state: Option<(u64, Option<[u8; 32]>)>,
     block_hashes: &mut Vec<[u8; 32]>,
+    last_sent_file_root: &mut Option<(u32, [u8; 32])>,
     remote_paused: &mut bool,
     write_half: &mut TlsWriteHalf,
     frame_rx: &mut mpsc::Receiver<Result<Frame, ProtocolError>>,
@@ -476,111 +898,37 @@ async fn send_single_file(
         }
     }
 
-    let mut sent_local_pause_frame = false;
-    loop {
-        while let Ok(frame_res) = frame_rx.try_recv() {
-            match frame_res {
-                Ok(Frame::Cancel { session_id: sid, .. }) if sid == session_id => {
-                    return SendFileOutcome::Cancelled
-                }
-                Ok(Frame::Pause { session_id: sid }) if sid == session_id => *remote_paused = true,
-                Ok(Frame::Unpause { session_id: sid }) if sid == session_id => *remote_paused = false,
-                Ok(Frame::ResumeAck { .. }) => *remote_paused = false,
-                Ok(Frame::VerifyErr { message, .. }) => return SendFileOutcome::FatalError(message),
-                Ok(_) => {}
-                Err(ProtocolError::Io(_)) => return SendFileOutcome::Disconnected,
-                Err(proto_err) => {
-                    return SendFileOutcome::FatalError(format!("Protocol error: {proto_err}"));
-                }
-            }
-        }
-        let st = *ctrl_rx.borrow_and_update();
-        if st == ControlState::Cancelled {
-            let _ = write_frame_timeout(
-                write_half,
-                &Frame::Cancel {
-                    session_id: session_id.to_string(),
-                    reason: "Cancelled by sender".to_string(),
-                },
-            )
-            .await;
-            return SendFileOutcome::Cancelled;
-        }
-        if st == ControlState::Paused || *remote_paused {
-            let paused_by = if st == ControlState::Paused {
-                Some("local")
-            } else {
-                Some("remote")
-            };
-            if st == ControlState::Paused && !sent_local_pause_frame {
-                if write_frame_timeout(
-                    write_half,
-                    &Frame::Pause {
-                        session_id: session_id.to_string(),
-                    },
-                )
-                .await
-                .is_err()
-                {
-                    return SendFileOutcome::Disconnected;
-                }
-                sent_local_pause_frame = true;
-            }
-            progress.reset_speed_window();
-            progress.emit_forced_with_pause(
-                sink,
-                &entry.relative_path,
-                entry.index,
-                completed_bytes,
-                TransferStatus::Paused,
-                paused_by,
-            );
-            tokio::select! {
-                biased;
-                changed = ctrl_rx.changed() => {
-                    if changed.is_err() {
-                        return SendFileOutcome::Cancelled;
-                    }
-                }
-                maybe_frame = frame_rx.recv() => {
-                    match maybe_frame {
-                        Some(Ok(Frame::Cancel { session_id: sid, .. })) if sid == session_id => {
-                            return SendFileOutcome::Cancelled
-                        }
-                        Some(Ok(Frame::Pause { session_id: sid })) if sid == session_id => *remote_paused = true,
-                        Some(Ok(Frame::Unpause { session_id: sid })) if sid == session_id => *remote_paused = false,
-                        Some(Ok(Frame::ResumeAck { .. })) => *remote_paused = false,
-                        Some(Ok(Frame::VerifyErr { message, .. })) => return SendFileOutcome::FatalError(message),
-                        Some(Ok(_)) => {}
-                        Some(Err(ProtocolError::Io(_))) | None => return SendFileOutcome::Disconnected,
-                        Some(Err(proto_err)) => return SendFileOutcome::FatalError(format!("Protocol error: {proto_err}")),
-                    }
-                }
-            }
-            continue;
-        }
-        if sent_local_pause_frame {
-            let _ = write_frame_timeout(
-                write_half,
-                &Frame::Unpause {
-                    session_id: session_id.to_string(),
-                },
-            )
-            .await;
-        }
-        break;
+    if let Err(outcome) = wait_while_paused(
+        session_id,
+        entry,
+        completed_bytes,
+        remote_paused,
+        write_half,
+        frame_rx,
+        ctrl_rx,
+        progress,
+        sink,
+    )
+    .await
+    {
+        return outcome;
     }
 
-    let (mut acc, mut file_offset) = match resume_state {
+    let prep = match resume_state {
         None => {
             block_hashes.clear();
+            *last_sent_file_root = None;
             let start_frame = Frame::FileStart {
                 file_index: entry.index,
                 relative_path: entry.relative_path.clone(),
                 total_size: entry.size,
             };
-            if write_frame(write_half, &start_frame).await.is_err() {
-                return SendFileOutcome::Disconnected;
+            match write_data_with_cancel(write_frame(write_half, &start_frame), ctrl_rx).await {
+                DataWriteOutcome::Ok => {}
+                DataWriteOutcome::Cancelled => return SendFileOutcome::Cancelled,
+                DataWriteOutcome::Failed(_) => {
+                    return drain_frame_error_or_disconnect(frame_rx, session_id).await;
+                }
             }
             progress.maybe_emit(
                 sink,
@@ -589,10 +937,33 @@ async fn send_single_file(
                 completed_bytes,
                 TransferStatus::Transferring,
             );
-            (BlockDigestAccumulator::new(), 0u64)
+            ResumePrep::Stream {
+                acc: Box::new(BlockDigestAccumulator::new()),
+                offset: 0,
+            }
+        }
+        Some((offset, None)) if entry.size > 0 && offset == entry.size => {
+            let blake3_hash = match *last_sent_file_root {
+                Some((cached_idx, cached_root)) if cached_idx == entry.index => cached_root,
+                _ => match compute_file_block_root_cancellable(local_path, entry.size, ctrl_rx)
+                    .await
+                {
+                    Ok(root) => root,
+                    Err(outcome) => return outcome,
+                },
+            };
+            progress.reset_speed_window();
+            progress.emit_forced(
+                sink,
+                &entry.relative_path,
+                entry.index,
+                completed_bytes.saturating_add(entry.size),
+                TransferStatus::Transferring,
+            );
+            ResumePrep::AlreadyCompleted(blake3_hash)
         }
         Some((offset, tail_block_hash)) => {
-            if offset > entry.size || (offset < entry.size && offset % (BLOCK_SIZE as u64) != 0) {
+            if offset > entry.size || offset % (BLOCK_SIZE as u64) != 0 {
                 return SendFileOutcome::FatalError(format!(
                     "Invalid resume offset {} for '{}' (size {})",
                     offset, entry.relative_path, entry.size
@@ -626,234 +997,106 @@ async fn send_single_file(
                 completed_bytes.saturating_add(offset),
                 TransferStatus::Transferring,
             );
-            (BlockDigestAccumulator::from_prefix(block_hashes.clone()), offset)
+            ResumePrep::Stream {
+                acc: Box::new(BlockDigestAccumulator::from_prefix(block_hashes.clone())),
+                offset,
+            }
         }
     };
 
-    sent_local_pause_frame = false;
-
-    while file_offset < entry.size {
-        loop {
-            match frame_rx.try_recv() {
-                Ok(Ok(Frame::Cancel { session_id: sid, .. })) if sid == session_id => {
-                    return SendFileOutcome::Cancelled
-                }
-                Ok(Ok(Frame::Pause { session_id: sid })) if sid == session_id => {
-                    *remote_paused = true;
-                }
-                Ok(Ok(Frame::Unpause { session_id: sid })) if sid == session_id => {
-                    *remote_paused = false;
-                }
-                Ok(Ok(Frame::ResumeAck { .. })) => {
-                    *remote_paused = false;
-                }
-                Ok(Ok(Frame::VerifyErr { message, .. })) => {
-                    return SendFileOutcome::FatalError(message);
-                }
-                Ok(Ok(_)) => {}
-                Ok(Err(ProtocolError::Io(_))) | Err(mpsc::error::TryRecvError::Disconnected) => {
-                    return SendFileOutcome::Disconnected;
-                }
-                Ok(Err(proto_err)) => {
-                    return SendFileOutcome::FatalError(format!("Protocol error: {proto_err}"));
-                }
-                Err(mpsc::error::TryRecvError::Empty) => break,
-            }
-        }
-
-        let local_state = *ctrl_rx.borrow_and_update();
-        if local_state == ControlState::Cancelled {
-            let _ = write_frame_timeout(
-                write_half,
-                &Frame::Cancel {
-                    session_id: session_id.to_string(),
-                    reason: "Cancelled by sender".to_string(),
-                },
-            )
-            .await;
-            return SendFileOutcome::Cancelled;
-        }
-
-        if local_state == ControlState::Paused || *remote_paused {
-            if local_state == ControlState::Paused && !sent_local_pause_frame {
-                if write_frame_timeout(
+    let blake3_hash: [u8; 32] = match prep {
+        ResumePrep::AlreadyCompleted(root) => root,
+        ResumePrep::Stream {
+            mut acc,
+            offset: mut file_offset,
+        } => {
+            while file_offset < entry.size {
+                if let Err(outcome) = wait_while_paused(
+                    session_id,
+                    entry,
+                    completed_bytes.saturating_add(file_offset),
+                    remote_paused,
                     write_half,
-                    &Frame::Pause {
-                        session_id: session_id.to_string(),
-                    },
+                    frame_rx,
+                    ctrl_rx,
+                    progress,
+                    sink,
                 )
                 .await
-                .is_err()
                 {
-                    return SendFileOutcome::Disconnected;
+                    return outcome;
                 }
-                sent_local_pause_frame = true;
-            }
 
-            let paused_by = if local_state == ControlState::Paused {
-                Some("local")
-            } else {
-                Some("remote")
-            };
-            progress.reset_speed_window();
-            progress.emit_forced_with_pause(
-                sink,
-                &entry.relative_path,
-                entry.index,
-                completed_bytes.saturating_add(file_offset),
-                TransferStatus::Paused,
-                paused_by,
-            );
-
-            let mut hb_ticker = tokio::time::interval(HEARTBEAT_INTERVAL);
-            hb_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-            while *ctrl_rx.borrow_and_update() == ControlState::Paused || *remote_paused {
-                tokio::select! {
-                    biased;
-                    changed = ctrl_rx.changed() => {
-                        if changed.is_err() {
-                            return SendFileOutcome::Cancelled;
-                        }
-                        let st = *ctrl_rx.borrow_and_update();
-                        if st == ControlState::Cancelled {
-                            let _ = write_frame_timeout(
-                                write_half,
-                                &Frame::Cancel {
-                                    session_id: session_id.to_string(),
-                                    reason: "Cancelled by sender".to_string(),
-                                },
-                            )
-                            .await;
-                            return SendFileOutcome::Cancelled;
-                        } else if st == ControlState::Paused && !sent_local_pause_frame {
-                            if write_frame_timeout(
-                                write_half,
-                                &Frame::Pause {
-                                    session_id: session_id.to_string(),
-                                },
-                            )
-                            .await
-                            .is_err()
-                            {
-                                return SendFileOutcome::Disconnected;
-                            }
-                            sent_local_pause_frame = true;
-                        }
-                    }
-                    _ = hb_ticker.tick() => {
-                        if write_frame_timeout(write_half, &Frame::Heartbeat {
-                            session_id: session_id.to_string(),
-                        }).await.is_err() {
-                            return SendFileOutcome::Disconnected;
-                        }
-                    }
-                    maybe_frame = frame_rx.recv() => {
-                        match maybe_frame {
-                            Some(Ok(Frame::Cancel { session_id: sid, .. })) if sid == session_id => {
-                                return SendFileOutcome::Cancelled
-                            }
-                            Some(Ok(Frame::Pause { session_id: sid })) if sid == session_id => {
-                                *remote_paused = true;
-                            }
-                            Some(Ok(Frame::Unpause { session_id: sid })) if sid == session_id => {
-                                *remote_paused = false;
-                            }
-                            Some(Ok(Frame::ResumeAck { .. })) => {
-                                *remote_paused = false;
-                            }
-                            Some(Ok(Frame::VerifyErr { message, .. })) => {
-                                return SendFileOutcome::FatalError(message);
-                            }
-                            Some(Ok(_)) => {}
-                            Some(Err(ProtocolError::Io(_))) | None => return SendFileOutcome::Disconnected,
-                            Some(Err(proto_err)) => {
-                                return SendFileOutcome::FatalError(format!("Protocol error: {proto_err}"));
-                            }
+                // 32-bit safe length bounding (`AUD-043`)
+                let remaining = entry.size - file_offset;
+                let target_len = remaining.min(chunk_buf.len() as u64) as usize;
+                let mut filled = 0usize;
+                while filled < target_len {
+                    match file.read(&mut chunk_buf[filled..target_len]).await {
+                        Ok(0) => break,
+                        Ok(n) => filled += n,
+                        Err(e) => {
+                            return SendFileOutcome::FatalError(format!(
+                                "Failed reading '{}': {e}",
+                                local_path.display()
+                            ));
                         }
                     }
                 }
-            }
 
-            if sent_local_pause_frame {
-                let _ = write_frame_timeout(
-                    write_half,
-                    &Frame::Unpause {
-                        session_id: session_id.to_string(),
-                    },
-                )
-                .await;
-                sent_local_pause_frame = false;
-            }
-            progress.reset_speed_window();
-            progress.emit_forced(
-                sink,
-                &entry.relative_path,
-                entry.index,
-                completed_bytes.saturating_add(file_offset),
-                TransferStatus::Transferring,
-            );
-            continue;
-        }
-
-        // 32-bit safe length bounding (`AUD-043`)
-        let remaining = entry.size - file_offset;
-        let target_len = remaining.min(chunk_buf.len() as u64) as usize;
-        let mut filled = 0usize;
-        while filled < target_len {
-            match file.read(&mut chunk_buf[filled..target_len]).await {
-                Ok(0) => break,
-                Ok(n) => filled += n,
-                Err(e) => {
+                if filled == 0 {
                     return SendFileOutcome::FatalError(format!(
-                        "Failed reading '{}': {e}",
+                        "Source file '{}' shrank unexpectedly during transfer",
                         local_path.display()
                     ));
                 }
+
+                acc.update(&chunk_buf[..filled]);
+                if acc.completed_count() > block_hashes.len() {
+                    if let Some(h) = acc.last_completed_block() {
+                        block_hashes.push(h);
+                    }
+                }
+
+                match write_data_with_cancel(
+                    write_chunk_slice(write_half, file_offset, &chunk_buf[..filled]),
+                    ctrl_rx,
+                )
+                .await
+                {
+                    DataWriteOutcome::Ok => {}
+                    DataWriteOutcome::Cancelled => return SendFileOutcome::Cancelled,
+                    DataWriteOutcome::Failed(_) => {
+                        return drain_frame_error_or_disconnect(frame_rx, session_id).await;
+                    }
+                }
+
+                file_offset = file_offset.saturating_add(filled as u64);
+                progress.record_bytes(filled as u64);
+                progress.maybe_emit(
+                    sink,
+                    &entry.relative_path,
+                    entry.index,
+                    completed_bytes.saturating_add(file_offset),
+                    TransferStatus::Transferring,
+                );
             }
+            (*acc).finalize_root(entry.size)
         }
+    };
 
-        if filled == 0 {
-            return SendFileOutcome::FatalError(format!(
-                "Source file '{}' shrank unexpectedly during transfer",
-                local_path.display()
-            ));
+    *last_sent_file_root = Some((entry.index, blake3_hash));
+
+    let end_frame = Frame::FileEnd {
+        file_index: entry.index,
+        blake3_hash,
+    };
+    match write_data_with_cancel(write_frame(write_half, &end_frame), ctrl_rx).await {
+        DataWriteOutcome::Ok => {}
+        DataWriteOutcome::Cancelled => return SendFileOutcome::Cancelled,
+        DataWriteOutcome::Failed(_) => {
+            return drain_frame_error_or_disconnect(frame_rx, session_id).await;
         }
-
-        acc.update(&chunk_buf[..filled]);
-        if acc.completed_count() > block_hashes.len() {
-            *block_hashes = acc.completed_blocks_snapshot();
-        }
-        if write_chunk_slice(write_half, file_offset, &chunk_buf[..filled])
-            .await
-            .is_err()
-        {
-            return SendFileOutcome::Disconnected;
-        }
-
-        file_offset = file_offset.saturating_add(filled as u64);
-        progress.record_bytes(filled as u64);
-        progress.maybe_emit(
-            sink,
-            &entry.relative_path,
-            entry.index,
-            completed_bytes.saturating_add(file_offset),
-            TransferStatus::Transferring,
-        );
-    }
-
-    let blake3_hash: [u8; 32] = acc.finalize_root(entry.size);
-    if write_frame(
-        write_half,
-        &Frame::FileEnd {
-            file_index: entry.index,
-            blake3_hash,
-        },
-    )
-    .await
-    .is_err()
-    {
-        return SendFileOutcome::Disconnected;
     }
 
     let verify_deadline = tokio::time::sleep(IDLE_READ_TIMEOUT);
@@ -878,39 +1121,21 @@ async fn send_single_file(
                 return SendFileOutcome::Disconnected;
             }
             maybe_frame = frame_rx.recv() => {
-                match maybe_frame {
-                    Some(Ok(Frame::VerifyOk { file_index })) if file_index == entry.index => {
+                match handle_control_frame(maybe_frame, session_id, remote_paused) {
+                    ControlFrameEffect::VerifyOk(file_index) if file_index == entry.index => {
                         return SendFileOutcome::Completed;
                     }
-                    Some(Ok(Frame::VerifyErr { message, .. })) => {
+                    ControlFrameEffect::VerifyOk(_) | ControlFrameEffect::Continue => {}
+                    ControlFrameEffect::VerifyErr(message) => {
                         return SendFileOutcome::FatalError(format!(
                             "Integrity verification failed for '{}': {message}",
                             entry.relative_path
                         ));
                     }
-                    Some(Ok(Frame::Cancel { session_id: sid, .. })) if sid == session_id => {
-                        return SendFileOutcome::Cancelled
-                    }
-                    Some(Ok(Frame::Pause { session_id: sid })) if sid == session_id => {
-                        *remote_paused = true;
+                    ControlFrameEffect::ResetVerifyDeadline => {
                         verify_deadline.as_mut().reset(tokio::time::Instant::now() + IDLE_READ_TIMEOUT);
                     }
-                    Some(Ok(Frame::Unpause { session_id: sid })) if sid == session_id => {
-                        *remote_paused = false;
-                        verify_deadline.as_mut().reset(tokio::time::Instant::now() + IDLE_READ_TIMEOUT);
-                    }
-                    Some(Ok(Frame::ResumeAck { .. })) => {
-                        *remote_paused = false;
-                        verify_deadline.as_mut().reset(tokio::time::Instant::now() + IDLE_READ_TIMEOUT);
-                    }
-                    Some(Ok(Frame::Heartbeat { .. })) => {
-                        verify_deadline.as_mut().reset(tokio::time::Instant::now() + IDLE_READ_TIMEOUT);
-                    }
-                    Some(Ok(_)) => {}
-                    Some(Err(ProtocolError::Io(_))) | None => return SendFileOutcome::Disconnected,
-                    Some(Err(proto_err)) => {
-                        return SendFileOutcome::FatalError(format!("Protocol error: {proto_err}"));
-                    }
+                    ControlFrameEffect::Outcome(outcome) => return outcome,
                 }
             }
         }
@@ -1130,9 +1355,15 @@ async fn attempt_resume_handshake(
     file_index: u32,
     ctrl_rx: &mut watch::Receiver<ControlState>,
 ) -> HandshakeAttempt {
+    match *ctrl_rx.borrow_and_update() {
+        ControlState::Cancelled => return HandshakeAttempt::Cancelled,
+        ControlState::Paused => return HandshakeAttempt::Paused,
+        ControlState::Running => {}
+    }
+
     let connect_fut = tokio::time::timeout(
         CONNECT_TIMEOUT,
-        connect_tuned_tls(target_addr, identity, Some(pinned_pubkey)),
+        connect_tuned_tls(target_addr, identity, pinned_pubkey),
     );
     tokio::pin!(connect_fut);
 
@@ -1151,7 +1382,7 @@ async fn attempt_resume_handshake(
             }
             res = &mut connect_fut => {
                 match res {
-                    Ok(Ok((s, _pk))) => break s,
+                    Ok(Ok(s)) => break s,
                     _ => return HandshakeAttempt::Retry,
                 }
             }

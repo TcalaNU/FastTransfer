@@ -3,6 +3,7 @@
 //! FastTransfer v3 — by TcalaNU (https://github.com/TcalaNU)
 
 mod fs_ops;
+pub mod mobile;
 mod receiver;
 mod sender;
 #[cfg(test)]
@@ -11,6 +12,7 @@ mod tests;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -21,14 +23,16 @@ use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify, RwLock, Semaphore};
 use tokio_rustls::TlsStream;
 use uuid::Uuid;
 
-use crate::crypto::{bytes_to_hex, DeviceIdentity};
+use crate::crypto::{bytes_to_hex, device_id_from_pubkey, DeviceIdentity};
 use crate::discovery::PeerEntry;
 use crate::protocol::{
-    read_frame_bounded, write_frame, FileManifestEntry, Frame, ProtocolError, BLOCK_SIZE,
+    read_frame_bounded_pooled, write_frame, FileManifestEntry, Frame, ProtocolError, BLOCK_SIZE,
 };
+pub(super) use crate::protocol::ChunkBufferPool;
 use crate::session_store::{SessionStore, StoredSession, DEFAULT_SESSION_TTL_SECS};
 
 pub use fs_ops::{connect_tuned_tcp, create_tuned_tcp_listener, tune_tcp_stream};
+pub(crate) use fs_ops::{is_windows_reparse_or_symlink_path, to_long_path};
 use fs_ops::{collect_files_to_send, remove_file_with_retry};
 use receiver::handle_incoming_connection;
 use sender::run_sender_session;
@@ -38,19 +42,23 @@ const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(150);
 const RECONNECT_BACKOFF_SECS: [u64; 5] = [1, 2, 4, 8, 16];
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
-const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const CONTROL_WRITE_TIMEOUT: Duration = Duration::from_secs(8);
+#[allow(dead_code)]
+pub(super) const DATA_WRITE_TIMEOUT: Duration = Duration::from_secs(20);
 const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 const PENDING_OFFER_TIMEOUT: Duration = Duration::from_secs(90);
-const COMPLETED_SESSION_RETAIN_SECS: u64 = 90;
+pub(super) const COMPLETED_SESSION_RETAIN_SECS: u64 = 90;
 const SESSION_IDLE_REAPER_SECS: u64 = 1800;
 const CANCEL_TOMBSTONE_TTL_SECS: u64 = 600;
 const MAX_INGRESS_CONNECTIONS: usize = 32;
+const MAX_INGRESS_PER_IP: usize = 8;
 const MAX_CONCURRENT_OFFERS: usize = 16;
 const MAX_CONCURRENT_RESUMES: usize = 16;
 const MAX_PENDING_OFFERS: usize = 16;
 const MAX_PENDING_PER_IP: usize = 4;
 const MAX_RECEIVE_SESSIONS: usize = 64;
+const MAX_RECENTLY_COMPLETED: usize = 128;
 const MAX_OFFER_FILES: usize = 10_000;
 const METADATA_SAVE_MIN_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const LARGE_SYNC_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
@@ -179,7 +187,7 @@ async fn write_frame_timeout<W: AsyncWrite + Unpin>(
 }
 
 fn spawn_frame_reader(
-    mut read_half: TlsReadHalf,
+    read_half: TlsReadHalf,
     capacity: usize,
     max_chunk_size: usize,
     allow_offer: bool,
@@ -187,10 +195,29 @@ fn spawn_frame_reader(
     mpsc::Receiver<Result<Frame, ProtocolError>>,
     tokio::task::JoinHandle<()>,
 ) {
+    spawn_frame_reader_pooled(read_half, capacity, max_chunk_size, allow_offer, None)
+}
+
+pub(super) fn spawn_frame_reader_pooled(
+    mut read_half: TlsReadHalf,
+    capacity: usize,
+    max_chunk_size: usize,
+    allow_offer: bool,
+    pool: Option<ChunkBufferPool>,
+) -> (
+    mpsc::Receiver<Result<Frame, ProtocolError>>,
+    tokio::task::JoinHandle<()>,
+) {
     let (tx, rx) = mpsc::channel(capacity);
     let handle = tokio::spawn(async move {
         loop {
-            let res = read_frame_bounded(&mut read_half, max_chunk_size, allow_offer).await;
+            let res = read_frame_bounded_pooled(
+                &mut read_half,
+                max_chunk_size,
+                allow_offer,
+                pool.as_ref(),
+            )
+            .await;
             let is_err = res.is_err();
             if tx.send(res).await.is_err() || is_err {
                 break;
@@ -208,7 +235,6 @@ struct SessionControl {
 struct ReceiveSessionMeta {
     session_id: String,
     peer_pubkey: [u8; 32],
-    peer_ip: String,
     sender_name: String,
     resume_token_hash: [u8; 32],
     save_dir: PathBuf,
@@ -216,9 +242,12 @@ struct ReceiveSessionMeta {
     files_order: Vec<FileManifestEntry>,
     files_map: Arc<HashMap<u32, FileManifestEntry>>,
     total_bytes: u64,
+    should_persist: bool,
     completed_files: HashMap<u32, [u8; 32]>,
     completed_bytes: u64,
     file_block_hashes: HashMap<u32, Vec<[u8; 32]>>,
+    last_file_name: String,
+    last_file_index: u32,
     active_part_path: Option<PathBuf>,
     last_preempt_at: Option<Instant>,
     session_lock: Arc<Mutex<()>>,
@@ -230,17 +259,14 @@ struct ReceiveSessionMeta {
 }
 
 impl ReceiveSessionMeta {
-    fn has_large_file(&self) -> bool {
-        self.files_order
-            .iter()
-            .any(|f| f.size >= METADATA_SAVE_MIN_FILE_BYTES)
+    fn should_persist(&self) -> bool {
+        self.should_persist
     }
 
     fn to_stored_session(&self) -> StoredSession {
         StoredSession {
             session_id: self.session_id.clone(),
             peer_pubkey_hex: bytes_to_hex(&self.peer_pubkey),
-            peer_ip: self.peer_ip.clone(),
             sender_name: self.sender_name.clone(),
             resume_token_hash_hex: bytes_to_hex(&self.resume_token_hash),
             save_dir: self.save_dir.clone(),
@@ -254,6 +280,13 @@ impl ReceiveSessionMeta {
             updated_at_unix: now_unix_secs(),
         }
     }
+}
+
+pub(super) struct RecentlyCompletedSession {
+    pub peer_pubkey: [u8; 32],
+    pub resume_token_hash: [u8; 32],
+    pub completed_files: HashMap<u32, (u64, [u8; 32])>,
+    pub completed_at: Instant,
 }
 
 struct ProgressTracker {
@@ -422,6 +455,49 @@ struct PendingOfferSlot {
     peer_ip: IpAddr,
 }
 
+pub(super) struct IpIngressPermit {
+    manager: Arc<TransferManager>,
+    ip: IpAddr,
+}
+
+impl Drop for IpIngressPermit {
+    fn drop(&mut self) {
+        let mut guard = self
+            .manager
+            .per_ip_ingress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = guard.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                guard.remove(&self.ip);
+            }
+        }
+    }
+}
+
+pub(super) struct ActiveTaskGuard {
+    active_tasks: Arc<AtomicUsize>,
+    idle_notify: Arc<Notify>,
+}
+
+impl ActiveTaskGuard {
+    pub(super) fn new(active_tasks: Arc<AtomicUsize>, idle_notify: Arc<Notify>) -> Self {
+        active_tasks.fetch_add(1, Ordering::SeqCst);
+        Self {
+            active_tasks,
+            idle_notify,
+        }
+    }
+}
+
+impl Drop for ActiveTaskGuard {
+    fn drop(&mut self) {
+        self.active_tasks.fetch_sub(1, Ordering::SeqCst);
+        self.idle_notify.notify_waiters();
+    }
+}
+
 pub struct TransferManager {
     receive_dir: RwLock<PathBuf>,
     auto_accept: RwLock<bool>,
@@ -431,7 +507,11 @@ pub struct TransferManager {
     pending_offers: RwLock<HashMap<String, PendingOfferSlot>>,
     controls: RwLock<HashMap<(String, TransferDirection), SessionControl>>,
     receive_sessions: RwLock<HashMap<String, Arc<Mutex<ReceiveSessionMeta>>>>,
+    recently_completed: RwLock<HashMap<String, RecentlyCompletedSession>>,
     cancelled_sessions: RwLock<HashMap<String, Instant>>,
+    per_ip_ingress: std::sync::Mutex<HashMap<IpAddr, usize>>,
+    active_tasks: Arc<AtomicUsize>,
+    idle_notify: Arc<Notify>,
     ingress_semaphore: Arc<Semaphore>,
     offer_semaphore: Arc<Semaphore>,
     resume_semaphore: Arc<Semaphore>,
@@ -455,11 +535,42 @@ impl TransferManager {
             pending_offers: RwLock::new(HashMap::new()),
             controls: RwLock::new(HashMap::new()),
             receive_sessions: RwLock::new(HashMap::new()),
+            recently_completed: RwLock::new(HashMap::new()),
             cancelled_sessions: RwLock::new(HashMap::new()),
+            per_ip_ingress: std::sync::Mutex::new(HashMap::new()),
+            active_tasks: Arc::new(AtomicUsize::new(0)),
+            idle_notify: Arc::new(Notify::new()),
             ingress_semaphore: Arc::new(Semaphore::new(MAX_INGRESS_CONNECTIONS)),
             offer_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_OFFERS)),
             resume_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_RESUMES)),
         })
+    }
+
+    pub(super) fn try_acquire_ip_ingress(self: &Arc<Self>, ip: IpAddr) -> Option<IpIngressPermit> {
+        let mut guard = self
+            .per_ip_ingress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let count = guard.entry(ip).or_insert(0);
+        if *count >= MAX_INGRESS_PER_IP {
+            if *count == 0 {
+                guard.remove(&ip);
+            }
+            return None;
+        }
+        *count += 1;
+        drop(guard);
+        Some(IpIngressPermit {
+            manager: Arc::clone(self),
+            ip,
+        })
+    }
+
+    pub(super) fn acquire_active_task(&self) -> ActiveTaskGuard {
+        ActiveTaskGuard::new(
+            Arc::clone(&self.active_tasks),
+            Arc::clone(&self.idle_notify),
+        )
     }
 
     pub async fn set_receive_dir(&self, dir: PathBuf) {
@@ -489,9 +600,15 @@ impl TransferManager {
             .collect()
     }
 
-    pub async fn has_active_transfers(&self) -> bool {
-        let has_controls = !self.controls.read().await.is_empty();
-        has_controls || !self.pending_offers.read().await.is_empty()
+    pub async fn pending_offer_count(&self) -> usize {
+        self.pending_offers.read().await.len()
+    }
+
+    pub fn try_has_pending_offers(&self) -> bool {
+        self.pending_offers
+            .try_read()
+            .map(|g| !g.is_empty())
+            .unwrap_or(false)
     }
 
     pub async fn cancel_all_for_shutdown(&self) {
@@ -503,6 +620,19 @@ impl TransferManager {
             self.controls.read().await.keys().cloned().collect();
         for (sid, dir) in active_keys {
             let _ = self.cancel_transfer_directed(&sid, Some(dir.as_str())).await;
+        }
+
+        if self.active_tasks.load(Ordering::SeqCst) > 0 {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+            while self.active_tasks.load(Ordering::SeqCst) > 0 {
+                let notified = self.idle_notify.notified();
+                if self.active_tasks.load(Ordering::SeqCst) == 0 {
+                    break;
+                }
+                if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                    break;
+                }
+            }
         }
     }
 
@@ -552,15 +682,24 @@ impl TransferManager {
                     accept_res = listener.accept() => {
                         match accept_res {
                             Ok((stream, peer_addr)) => {
+                                let Some(ip_permit) = manager.try_acquire_ip_ingress(peer_addr.ip())
+                                else {
+                                    drop(stream);
+                                    continue;
+                                };
                                 let Ok(permit) = Arc::clone(&manager.ingress_semaphore).try_acquire_owned()
                                 else {
+                                    drop(ip_permit);
                                     drop(stream);
                                     continue;
                                 };
                                 tune_tcp_stream(&stream);
                                 let mgr = Arc::clone(&manager);
                                 let sink_clone = Arc::clone(&sink);
+                                let active_guard = manager.acquire_active_task();
                                 tokio::spawn(async move {
+                                    let _ip_permit = ip_permit;
+                                    let _active_guard = active_guard;
                                     handle_incoming_connection(mgr, stream, peer_addr, permit, sink_clone).await;
                                 });
                             }
@@ -588,24 +727,47 @@ impl TransferManager {
             let mut cancelled = self.cancelled_sessions.write().await;
             cancelled.retain(|_, ts| now.duration_since(*ts).as_secs() < CANCEL_TOMBSTONE_TTL_SECS);
         }
+        {
+            let mut recent = self.recently_completed.write().await;
+            recent.retain(|_, entry| {
+                now.duration_since(entry.completed_at).as_secs() < COMPLETED_SESSION_RETAIN_SECS
+            });
+        }
 
-        let stale_ids: Vec<String> = {
+        let candidate_ids: Vec<String> = {
             let sessions = self.receive_sessions.read().await;
-            let mut expired = Vec::new();
+            let mut candidates = Vec::new();
             for (sid, meta_arc) in sessions.iter() {
                 if let Ok(meta) = meta_arc.try_lock() {
                     if meta.last_activity.elapsed().as_secs() >= SESSION_IDLE_REAPER_SECS
                         && meta.session_lock.try_lock().is_ok()
                     {
-                        expired.push(sid.clone());
+                        candidates.push(sid.clone());
                     }
                 }
             }
-            expired
+            candidates
         };
 
-        for sid in stale_ids {
-            let removed = { self.receive_sessions.write().await.remove(&sid) };
+        for sid in candidate_ids {
+            let removed = {
+                let mut sessions = self.receive_sessions.write().await;
+                let should_remove = match sessions.get(&sid) {
+                    Some(meta_arc) => match meta_arc.try_lock() {
+                        Ok(meta) => {
+                            meta.last_activity.elapsed().as_secs() >= SESSION_IDLE_REAPER_SECS
+                                && meta.session_lock.try_lock().is_ok()
+                        }
+                        Err(_) => false,
+                    },
+                    None => false,
+                };
+                if should_remove {
+                    sessions.remove(&sid)
+                } else {
+                    None
+                }
+            };
             if let Some(meta_arc) = removed {
                 let maybe_part = {
                     let mut meta = meta_arc.lock().await;
@@ -618,9 +780,13 @@ impl TransferManager {
                     .write()
                     .await
                     .remove(&(sid.clone(), TransferDirection::Receive));
-                self.session_store.delete(&sid);
+                self.session_store.delete_async(&sid).await;
             }
         }
+
+        self.session_store
+            .prune_expired_async(DEFAULT_SESSION_TTL_SECS)
+            .await;
     }
 
     async fn mark_session_cancelled(&self, session_id: &str) {
@@ -647,7 +813,7 @@ impl TransferManager {
         peer_id: String,
         target_ip: String,
         target_port: u16,
-        expected_pubkey: Option<[u8; 32]>,
+        expected_pubkey: [u8; 32],
         peer_name: String,
         paths: Vec<String>,
         peers: Arc<RwLock<HashMap<String, PeerEntry>>>,
@@ -655,6 +821,9 @@ impl TransferManager {
     ) -> Result<String, String> {
         if peer_id == local_id || (target_ip == local_ip && target_port == local_port) {
             return Err("Cannot transfer files to this same FastTransfer instance".to_string());
+        }
+        if device_id_from_pubkey(&expected_pubkey) != peer_id {
+            return Err("Peer public key does not match peer device ID".to_string());
         }
 
         let ip: IpAddr = target_ip
@@ -697,6 +866,7 @@ impl TransferManager {
         let manager = Arc::clone(self);
         let sid_clone = session_id.clone();
         tokio::spawn(async move {
+            let _active_guard = manager.acquire_active_task();
             run_sender_session(
                 manager,
                 sid_clone,
@@ -778,18 +948,79 @@ impl TransferManager {
         direction: Option<&str>,
     ) -> Result<(), String> {
         let dir = TransferDirection::from_opt(direction);
-        let controls = self.controls.read().await;
-        let keys = Self::resolve_control_keys(&controls, session_id, dir);
-        let Some(key) = keys.first() else {
-            return Err(format!("No active transfer session '{session_id}'"));
+        let paused_dir = {
+            let controls = self.controls.read().await;
+            let keys = Self::resolve_control_keys(&controls, session_id, dir);
+            let Some(key) = keys.first() else {
+                return Err(format!("No active transfer session '{session_id}'"));
+            };
+            let ctrl = &controls[key];
+            if *ctrl.tx.borrow() == ControlState::Cancelled {
+                return Err("Transfer has already been cancelled".to_string());
+            }
+            ctrl.tx
+                .send(ControlState::Paused)
+                .map_err(|_| "Transfer session channel closed".to_string())?;
+            key.1
         };
-        let ctrl = &controls[key];
-        if *ctrl.tx.borrow() == ControlState::Cancelled {
-            return Err("Transfer has already been cancelled".to_string());
+
+        if dir != Some(TransferDirection::Send) && paused_dir == TransferDirection::Receive {
+            let maybe_meta = {
+                let sessions = self.receive_sessions.read().await;
+                sessions.get(session_id).cloned()
+            };
+            if let Some(meta_arc) = maybe_meta {
+                let session_lock = {
+                    let meta = meta_arc.lock().await;
+                    Arc::clone(&meta.session_lock)
+                };
+                if let Ok(_guard) = session_lock.try_lock_owned() {
+                    let snap = {
+                        let meta = meta_arc.lock().await;
+                        if meta.completion_emitted {
+                            None
+                        } else {
+                            Some((
+                                Arc::clone(&meta.sink),
+                                meta.sender_name.clone(),
+                                meta.files_order.len() as u32,
+                                meta.total_bytes,
+                                meta.completed_bytes,
+                                meta.last_file_name.clone(),
+                                meta.last_file_index,
+                            ))
+                        }
+                    };
+                    if let Some((
+                        sink,
+                        sender_name,
+                        total_files,
+                        total_bytes,
+                        completed_bytes,
+                        last_file_name,
+                        last_file_index,
+                    )) = snap
+                    {
+                        let mut tracker = ProgressTracker::new(
+                            session_id,
+                            "receive",
+                            &sender_name,
+                            total_files,
+                            total_bytes,
+                        );
+                        tracker.emit_forced_with_pause(
+                            &sink,
+                            &last_file_name,
+                            last_file_index,
+                            completed_bytes,
+                            TransferStatus::Paused,
+                            Some("local"),
+                        );
+                    }
+                }
+            }
         }
-        ctrl.tx
-            .send(ControlState::Paused)
-            .map_err(|_| "Transfer session channel closed".to_string())?;
+
         Ok(())
     }
 
@@ -855,7 +1086,15 @@ impl TransferManager {
                     Arc::clone(&meta.session_lock)
                 };
                 if let Ok(_guard) = session_lock.try_lock_owned() {
-                    let (part_path, sink, sender_name, total_files, total_bytes, completed_bytes) = {
+                    let (
+                        part_path,
+                        sink,
+                        sender_name,
+                        total_files,
+                        total_bytes,
+                        completed_bytes,
+                        completion_emitted,
+                    ) = {
                         let mut meta = meta_arc.lock().await;
                         (
                             meta.active_part_path.take(),
@@ -864,6 +1103,7 @@ impl TransferManager {
                             meta.files_order.len() as u32,
                             meta.total_bytes,
                             meta.completed_bytes,
+                            meta.completion_emitted,
                         )
                     };
                     if let Some(p) = part_path {
@@ -871,14 +1111,16 @@ impl TransferManager {
                     }
                     self.cleanup_receive_session(session_id).await;
 
-                    let mut tracker = ProgressTracker::new(
-                        session_id,
-                        "receive",
-                        &sender_name,
-                        total_files,
-                        total_bytes,
-                    );
-                    tracker.emit_forced(&sink, "", 0, completed_bytes, TransferStatus::Cancelled);
+                    if !completion_emitted {
+                        let mut tracker = ProgressTracker::new(
+                            session_id,
+                            "receive",
+                            &sender_name,
+                            total_files,
+                            total_bytes,
+                        );
+                        tracker.emit_forced(&sink, "", 0, completed_bytes, TransferStatus::Cancelled);
+                    }
                 }
             }
         }
@@ -888,18 +1130,6 @@ impl TransferManager {
         } else {
             Err(format!("No active transfer session '{session_id}'"))
         }
-    }
-
-    pub async fn pause_transfer(&self, session_id: &str) -> Result<(), String> {
-        self.pause_transfer_directed(session_id, None).await
-    }
-
-    pub async fn resume_transfer(&self, session_id: &str) -> Result<(), String> {
-        self.resume_transfer_directed(session_id, None).await
-    }
-
-    pub async fn cancel_transfer(&self, session_id: &str) -> Result<(), String> {
-        self.cancel_transfer_directed(session_id, None).await
     }
 
     async fn try_register_control(
@@ -948,12 +1178,45 @@ impl TransferManager {
             .remove(&(session_id.to_string(), dir));
     }
 
+    pub(super) async fn mark_receive_session_completed(
+        &self,
+        session_id: &str,
+        recent: RecentlyCompletedSession,
+    ) {
+        self.receive_sessions.write().await.remove(session_id);
+        self.controls
+            .write()
+            .await
+            .remove(&(session_id.to_string(), TransferDirection::Receive));
+        self.session_store.delete_async(session_id).await;
+
+        let mut map = self.recently_completed.write().await;
+        if map.len() >= MAX_RECENTLY_COMPLETED && !map.contains_key(session_id) {
+            let now = Instant::now();
+            map.retain(|_, v| {
+                now.duration_since(v.completed_at).as_secs() < COMPLETED_SESSION_RETAIN_SECS
+            });
+            while map.len() >= MAX_RECENTLY_COMPLETED {
+                if let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, v)| v.completed_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest_key);
+                } else {
+                    break;
+                }
+            }
+        }
+        map.insert(session_id.to_string(), recent);
+    }
+
     async fn cleanup_receive_session(&self, session_id: &str) {
         self.receive_sessions.write().await.remove(session_id);
         self.controls
             .write()
             .await
             .remove(&(session_id.to_string(), TransferDirection::Receive));
-        self.session_store.delete(session_id);
+        self.session_store.delete_async(session_id).await;
     }
 }

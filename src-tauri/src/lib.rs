@@ -8,22 +8,67 @@ pub mod protocol;
 pub mod session_store;
 pub mod transfer;
 
-use std::collections::{HashMap, HashSet};
-use std::path::{Component, Path, PathBuf};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock as StdRwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 use tokio::sync::{watch, RwLock};
 
-use crate::discovery::{DiscoveryStatusEvent, LocalDeviceInfo, PeerEntry, PeerInfo};
+use crate::discovery::{DiscoveryHandle, DiscoveryStatusEvent, LocalDeviceInfo, PeerEntry, PeerInfo};
+use crate::transfer::mobile::{MobilePortalManager, MobilePortalStatusSnapshot};
 use crate::transfer::{
-    IncomingTransferRequestEvent, TransferCompletedEvent, TransferErrorEvent, TransferEventSink,
-    TransferManager, TransferProgressEvent, TransferStatus,
+    is_windows_reparse_or_symlink_path, to_long_path, IncomingTransferRequestEvent,
+    TransferCompletedEvent, TransferErrorEvent, TransferEventSink, TransferManager,
+    TransferProgressEvent, TransferStatus,
 };
+
+const MAX_ALLOWED_PATHS: usize = 50_000;
+const MAX_ACTIVE_TRANSFER_SNAPSHOTS: usize = 128;
+
+#[derive(Default)]
+pub struct AllowedPathsStore {
+    set: HashSet<PathBuf>,
+    order: VecDeque<PathBuf>,
+}
+
+impl AllowedPathsStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, path: PathBuf) {
+        if self.set.contains(&path) {
+            return;
+        }
+        while self.set.len() >= MAX_ALLOWED_PATHS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.set.remove(&oldest);
+            } else {
+                self.set.clear();
+                break;
+            }
+        }
+        self.set.insert(path.clone());
+        self.order.push_back(path);
+    }
+
+    pub fn contains(&self, path: &Path) -> bool {
+        self.set.contains(path)
+    }
+
+    pub fn len(&self) -> usize {
+        self.set.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.set.is_empty()
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DroppedItemInfo {
@@ -37,16 +82,25 @@ pub struct SnapshotResponse<T> {
     pub items: Vec<T>,
 }
 
+pub type ActiveTransferMap =
+    Arc<StdRwLock<HashMap<(String, String), (TransferProgressEvent, Instant)>>>;
+
 pub struct AppState {
     pub local_info: Arc<RwLock<LocalDeviceInfo>>,
     pub peers: Arc<RwLock<HashMap<String, PeerEntry>>>,
     pub transfer_manager: Arc<TransferManager>,
+    pub mobile_portal: Arc<MobilePortalManager>,
     pub sink: Arc<dyn TransferEventSink>,
-    pub allowed_send_paths: Arc<StdRwLock<HashSet<PathBuf>>>,
-    pub active_transfers: Arc<StdRwLock<HashMap<(String, String), TransferProgressEvent>>>,
+    pub identity: crypto::DeviceIdentity,
+    pub restricted_data_dir: PathBuf,
+    pub allowed_send_paths: Arc<StdRwLock<AllowedPathsStore>>,
+    pub active_transfers: ActiveTransferMap,
     pub discovery_status: Arc<StdRwLock<Option<DiscoveryStatusEvent>>>,
+    pub discovery_handle: StdMutex<Option<DiscoveryHandle>>,
+    pub startup_warning: StdRwLock<Option<String>>,
     pub state_seq: Arc<AtomicU64>,
     pub shutdown_tx: watch::Sender<bool>,
+    pub shutdown_started: AtomicBool,
     pub allow_force_close: Arc<AtomicBool>,
 }
 
@@ -63,7 +117,7 @@ pub struct LocalInfoResponse {
 
 struct TauriEventSink {
     app: tauri::AppHandle,
-    active_transfers: Arc<StdRwLock<HashMap<(String, String), TransferProgressEvent>>>,
+    active_transfers: ActiveTransferMap,
     state_seq: Arc<AtomicU64>,
 }
 
@@ -98,8 +152,8 @@ impl TransferEventSink for TauriEventSink {
             ) {
                 guard.remove(&key);
             } else {
-                if guard.len() >= 128 && !guard.contains_key(&key) {
-                    guard.retain(|_, v| {
+                if guard.len() >= MAX_ACTIVE_TRANSFER_SNAPSHOTS && !guard.contains_key(&key) {
+                    guard.retain(|_, (v, _)| {
                         !matches!(
                             v.status,
                             TransferStatus::Completed
@@ -107,8 +161,17 @@ impl TransferEventSink for TauriEventSink {
                                 | TransferStatus::Error
                         )
                     });
+                    if guard.len() >= MAX_ACTIVE_TRANSFER_SNAPSHOTS {
+                        if let Some(oldest_key) = guard
+                            .iter()
+                            .min_by_key(|(_, (_, ts))| *ts)
+                            .map(|(k, _)| k.clone())
+                        {
+                            guard.remove(&oldest_key);
+                        }
+                    }
                 }
-                guard.insert(key, event.clone());
+                guard.insert(key, (event.clone(), Instant::now()));
             }
         }
         if let Err(e) = self.app.emit("transfer-progress", event) {
@@ -139,67 +202,166 @@ impl TransferEventSink for TauriEventSink {
 
 fn is_unc_path(path: &Path) -> bool {
     let raw = path.to_string_lossy();
-    raw.starts_with(r"\\") || raw.starts_with("//")
+    if raw.starts_with("//") {
+        return true;
+    }
+    for comp in path.components() {
+        if let Component::Prefix(prefix) = comp {
+            return matches!(
+                prefix.kind(),
+                Prefix::UNC(_, _)
+                    | Prefix::VerbatimUNC(_, _)
+                    | Prefix::DeviceNS(_)
+                    | Prefix::Verbatim(_)
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    if raw.starts_with(r"\\") && !raw.starts_with(r"\\?\") {
+        return true;
+    }
+    false
 }
 
-fn is_restricted_system_dir(path: &Path) -> bool {
+fn strip_verbatim_disk_prefix(path: &Path) -> PathBuf {
+    let is_verbatim_disk = matches!(
+        path.components().next(),
+        Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::VerbatimDisk(_))
+    );
+    if !is_verbatim_disk {
+        return path.to_path_buf();
+    }
+    if let Some(s) = path.to_str() {
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
     #[cfg(windows)]
     {
-        let normalized = path
-            .to_string_lossy()
-            .replace('/', "\\")
-            .trim_start_matches(r"\\?\")
-            .to_ascii_lowercase();
+        use std::ffi::OsString;
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        const PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+        let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if wide.starts_with(&PREFIX) {
+            return PathBuf::from(OsString::from_wide(&wide[PREFIX.len()..]));
+        }
+    }
+    path.to_path_buf()
+}
+
+fn normalize_for_dir_prefix_cmp(path: &Path) -> String {
+    let stripped = strip_verbatim_disk_prefix(path);
+    let s = stripped.to_string_lossy().replace('/', "\\");
+    let trimmed = s.trim_end_matches('\\');
+    #[cfg(windows)]
+    {
+        trimmed.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        trimmed.to_string()
+    }
+}
+
+fn path_matches_dir_or_child(normalized_path: &str, dir_prefix: &str) -> bool {
+    if dir_prefix.is_empty() {
+        return false;
+    }
+    normalized_path == dir_prefix || normalized_path.starts_with(&format!("{dir_prefix}\\"))
+}
+
+fn is_restricted_system_dir(path: &Path, restricted_data_dir: Option<&Path>) -> bool {
+    let normalized = normalize_for_dir_prefix_cmp(path);
+
+    if let Some(data_dir) = restricted_data_dir {
+        let data_norm = normalize_for_dir_prefix_cmp(data_dir);
+        if path_matches_dir_or_child(&normalized, &data_norm) {
+            return true;
+        }
+    }
+
+    #[cfg(windows)]
+    {
         let restricted_vars = ["SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)"];
         for var in restricted_vars {
             if let Ok(val) = std::env::var(var) {
-                let sys = val.to_ascii_lowercase();
-                if !sys.is_empty()
-                    && (normalized == sys || normalized.starts_with(&format!("{sys}\\")))
-                {
+                let sys = val.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+                if path_matches_dir_or_child(&normalized, &sys) {
                     return true;
                 }
             }
         }
         if let Ok(pd) = std::env::var("ProgramData") {
-            let startup = format!("{}\\microsoft\\windows\\start menu", pd.to_ascii_lowercase());
-            if normalized.starts_with(&startup) {
-                return true;
+            let pd_clean = pd.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+            if !pd_clean.is_empty() {
+                let start_menu = format!("{pd_clean}\\microsoft\\windows\\start menu");
+                if path_matches_dir_or_child(&normalized, &start_menu) {
+                    return true;
+                }
+            }
+        }
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let appdata_clean = appdata.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+            if !appdata_clean.is_empty() {
+                let startup =
+                    format!("{appdata_clean}\\microsoft\\windows\\start menu\\programs\\startup");
+                if path_matches_dir_or_child(&normalized, &startup) {
+                    return true;
+                }
             }
         }
     }
     #[cfg(not(windows))]
-    let _ = path;
+    let _ = normalized;
     false
 }
 
-fn normalize_allowlisted_path(raw: &Path) -> Option<PathBuf> {
-    if !raw.is_absolute() || is_unc_path(raw) || is_restricted_system_dir(raw) {
+fn normalize_allowlisted_path(raw: &Path, restricted_data_dir: Option<&Path>) -> Option<PathBuf> {
+    if !raw.is_absolute()
+        || is_unc_path(raw)
+        || is_restricted_system_dir(raw, restricted_data_dir)
+    {
         return None;
     }
     if raw.components().any(|c| matches!(c, Component::ParentDir)) {
         return None;
     }
-    std::fs::canonicalize(raw)
-        .ok()
-        .or_else(|| Some(raw.components().collect()))
+    if is_windows_reparse_or_symlink_path(raw) {
+        return None;
+    }
+    let canonical = std::fs::canonicalize(raw).ok()?;
+    let normalized = strip_verbatim_disk_prefix(&canonical);
+    if is_unc_path(&normalized) || is_restricted_system_dir(&normalized, restricted_data_dir) {
+        return None;
+    }
+    Some(normalized)
 }
 
-fn register_allowed_paths(store: &Arc<StdRwLock<HashSet<PathBuf>>>, paths: &[PathBuf]) {
+fn register_allowed_paths(
+    store: &Arc<StdRwLock<AllowedPathsStore>>,
+    paths: &[PathBuf],
+    restricted_data_dir: Option<&Path>,
+) {
+    let normalized: Vec<PathBuf> = paths
+        .iter()
+        .filter_map(|p| normalize_allowlisted_path(p, restricted_data_dir))
+        .collect();
+    if normalized.is_empty() {
+        return;
+    }
     let Ok(mut guard) = store.write() else {
         return;
     };
-    if guard.len() > 20_000 {
-        guard.clear();
-    }
-    for p in paths {
-        if let Some(norm) = normalize_allowlisted_path(p) {
-            guard.insert(norm);
-        }
+    for norm in normalized {
+        guard.insert(norm);
     }
 }
 
-fn is_path_allowlisted(raw: &str, store: &Arc<StdRwLock<HashSet<PathBuf>>>) -> Result<String, String> {
+fn is_path_allowlisted(
+    raw: &str,
+    store: &Arc<StdRwLock<AllowedPathsStore>>,
+    restricted_data_dir: Option<&Path>,
+) -> Result<String, String> {
     let candidate = Path::new(raw.trim());
     if !candidate.is_absolute() {
         return Err("Only absolute local paths are allowed".to_string());
@@ -213,13 +375,17 @@ fn is_path_allowlisted(raw: &str, store: &Arc<StdRwLock<HashSet<PathBuf>>>) -> R
     {
         return Err("Parent directory traversal is not permitted".to_string());
     }
-    if is_restricted_system_dir(candidate) {
+    if is_restricted_system_dir(candidate, restricted_data_dir) {
         return Err("Restricted system paths cannot be shared".to_string());
+    }
+    if is_windows_reparse_or_symlink_path(candidate) {
+        return Err("Symlinks, junctions, and inaccessible paths cannot be shared".to_string());
     }
 
     let canonical = std::fs::canonicalize(candidate)
         .map_err(|e| format!("Cannot resolve path '{}': {e}", candidate.display()))?;
-    if is_unc_path(&canonical) || is_restricted_system_dir(&canonical) {
+    let normalized = strip_verbatim_disk_prefix(&canonical);
+    if is_unc_path(&normalized) || is_restricted_system_dir(&normalized, restricted_data_dir) {
         return Err("Resolved path points outside allowed local folders".to_string());
     }
 
@@ -227,26 +393,30 @@ fn is_path_allowlisted(raw: &str, store: &Arc<StdRwLock<HashSet<PathBuf>>>) -> R
         let guard = store
             .read()
             .map_err(|_| "Allowlist lock unavailable".to_string())?;
-        guard.iter().any(|root| canonical == *root || canonical.starts_with(root))
+        normalized.ancestors().any(|anc| guard.contains(anc))
     };
 
     if !allowed {
         return Err("Selected path was not authorized via file picker or drag-and-drop".to_string());
     }
 
-    canonical
+    normalized
         .to_str()
         .map(ToString::to_string)
         .ok_or_else(|| "Selected path is not valid UTF-8".to_string())
 }
 
-async fn ensure_valid_receive_dir(raw_path: &str) -> Result<PathBuf, String> {
+async fn ensure_valid_receive_dir(
+    raw_path: &str,
+    restricted_data_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
         return Err("Receive directory path cannot be empty".to_string());
     }
 
     let raw = PathBuf::from(trimmed);
+    let restricted = restricted_data_dir.map(Path::to_path_buf);
     tokio::task::spawn_blocking(move || {
         if !raw.is_absolute() {
             return Err("Receive directory must be an absolute path".to_string());
@@ -257,42 +427,53 @@ async fn ensure_valid_receive_dir(raw_path: &str) -> Result<PathBuf, String> {
         if raw.components().any(|c| matches!(c, Component::ParentDir)) {
             return Err("Receive directory cannot contain '..'".to_string());
         }
-        let normalized: PathBuf = raw.components().collect();
-        if normalized.as_os_str().is_empty() || is_restricted_system_dir(&normalized) {
+        let normalized = strip_verbatim_disk_prefix(&raw.components().collect::<PathBuf>());
+        if normalized.as_os_str().is_empty()
+            || is_restricted_system_dir(&normalized, restricted.as_deref())
+        {
             return Err("Selected folder is a protected system directory".to_string());
         }
 
-        std::fs::create_dir_all(&normalized).map_err(|e| {
+        let normalized_long = to_long_path(&normalized);
+        std::fs::create_dir_all(&normalized_long).map_err(|e| {
             format!(
                 "Failed to create directory '{}': {e}",
                 normalized.display()
             )
         })?;
 
-        let meta = std::fs::symlink_metadata(&normalized).map_err(|e| {
+        let meta = std::fs::symlink_metadata(&normalized_long).map_err(|e| {
             format!(
                 "Failed to inspect directory '{}': {e}",
                 normalized.display()
             )
         })?;
 
-        if !meta.is_dir() || meta.file_type().is_symlink() {
+        if !meta.is_dir() || is_windows_reparse_or_symlink_path(&normalized) {
             return Err(format!(
                 "Selected path '{}' is not a valid local directory",
                 normalized.display()
             ));
         }
 
+        if let Ok(canon) = std::fs::canonicalize(&normalized_long) {
+            let canon_clean = strip_verbatim_disk_prefix(&canon);
+            if is_restricted_system_dir(&canon_clean, restricted.as_deref()) {
+                return Err("Selected folder resolves inside a protected directory".to_string());
+            }
+        }
+
         // Write probe verifies real NTFS permissions / read-only media (`AUD-040`).
         let probe = normalized.join(format!(".ft_write_probe_{}", uuid::Uuid::new_v4()));
+        let probe_long = to_long_path(&probe);
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&probe)
+            .open(&probe_long)
         {
             Ok(f) => {
                 drop(f);
-                let _ = std::fs::remove_file(&probe);
+                let _ = std::fs::remove_file(&probe_long);
             }
             Err(e) => {
                 return Err(format!(
@@ -318,6 +499,15 @@ async fn get_local_info(state: tauri::State<'_, AppState>) -> Result<LocalInfoRe
         .to_string_lossy()
         .into_owned();
     let auto_accept = state.transfer_manager.get_auto_accept().await;
+
+    if let Some(warning) = state
+        .startup_warning
+        .write()
+        .ok()
+        .and_then(|mut g| g.take())
+    {
+        state.sink.on_warning(&warning);
+    }
 
     Ok(LocalInfoResponse {
         id: local.id,
@@ -354,7 +544,7 @@ async fn get_active_transfers(
     let items = state
         .active_transfers
         .read()
-        .map(|g| g.values().cloned().collect())
+        .map(|g| g.values().map(|(evt, _)| evt.clone()).collect())
         .unwrap_or_default();
     Ok(SnapshotResponse { seq, items })
 }
@@ -379,6 +569,23 @@ async fn set_auto_accept(
     Ok(state.transfer_manager.get_auto_accept().await)
 }
 
+async fn validate_allowlisted_paths(
+    state: &AppState,
+    paths: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let allowlist = Arc::clone(&state.allowed_send_paths);
+    let restricted_dir = state.restricted_data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut out = Vec::with_capacity(paths.len());
+        for raw in &paths {
+            out.push(is_path_allowlisted(raw, &allowlist, Some(&restricted_dir))?);
+        }
+        Ok::<Vec<String>, String>(out)
+    })
+    .await
+    .map_err(|e| format!("Path validation task failed: {e}"))?
+}
+
 #[tauri::command]
 async fn start_send(
     state: tauri::State<'_, AppState>,
@@ -389,10 +596,7 @@ async fn start_send(
         return Err("No files or folders selected".to_string());
     }
 
-    let mut validated_paths = Vec::with_capacity(paths.len());
-    for raw in &paths {
-        validated_paths.push(is_path_allowlisted(raw, &state.allowed_send_paths)?);
-    }
+    let validated_paths = validate_allowlisted_paths(&state, paths).await?;
 
     let peer_entry = {
         let peers = state.peers.read().await;
@@ -402,11 +606,14 @@ async fn start_send(
             .ok_or_else(|| format!("Peer '{peer_id}' is not online"))?
     };
 
-    if peer_entry.info.legacy_v2 {
-        return Err("Perangkat tujuan masih menggunakan FastTransfer v0.2 — harap update ke v0.3.".to_string());
+    let expected_pubkey = crypto::hex_to_bytes::<32>(&peer_entry.info.pubkey_hex)
+        .map_err(|e| format!("Peer '{peer_id}' has invalid or missing public key: {e}"))?;
+    if crypto::device_id_from_pubkey(&expected_pubkey) != peer_id {
+        return Err(format!(
+            "Peer '{peer_id}' identity mismatch: public key does not match peer ID"
+        ));
     }
 
-    let expected_pubkey = crypto::hex_to_bytes::<32>(&peer_entry.info.pubkey_hex).ok();
     let local = state.local_info.read().await.clone();
 
     state
@@ -474,6 +681,9 @@ async fn cancel_transfer(
     session_id: String,
     direction: Option<String>,
 ) -> Result<(), String> {
+    if session_id.starts_with("mob-") {
+        return state.mobile_portal.cancel_transfer(&session_id).await;
+    }
     state
         .transfer_manager
         .cancel_transfer_directed(&session_id, direction.as_deref())
@@ -481,11 +691,119 @@ async fn cancel_transfer(
 }
 
 #[tauri::command]
+async fn start_mobile_portal(
+    state: tauri::State<'_, AppState>,
+    preferred_ip: Option<String>,
+) -> Result<MobilePortalStatusSnapshot, String> {
+    state.mobile_portal.start(preferred_ip).await
+}
+
+#[tauri::command]
+async fn stop_mobile_portal(
+    state: tauri::State<'_, AppState>,
+) -> Result<MobilePortalStatusSnapshot, String> {
+    Ok(state.mobile_portal.stop().await)
+}
+
+#[tauri::command]
+async fn get_mobile_portal_status(
+    state: tauri::State<'_, AppState>,
+) -> Result<MobilePortalStatusSnapshot, String> {
+    Ok(state.mobile_portal.status().await)
+}
+
+#[tauri::command]
+async fn set_mobile_selected_ip(
+    state: tauri::State<'_, AppState>,
+    ip: String,
+) -> Result<MobilePortalStatusSnapshot, String> {
+    state.mobile_portal.set_selected_ip(ip).await
+}
+
+#[tauri::command]
+async fn set_mobile_shared_paths(
+    state: tauri::State<'_, AppState>,
+    paths: Vec<String>,
+) -> Result<MobilePortalStatusSnapshot, String> {
+    let validated = if paths.is_empty() {
+        Vec::new()
+    } else {
+        validate_allowlisted_paths(&state, paths).await?
+    };
+    state.mobile_portal.set_shared_paths(validated).await
+}
+
+#[tauri::command]
+async fn set_mobile_auto_accept(
+    state: tauri::State<'_, AppState>,
+    enabled: bool,
+) -> Result<MobilePortalStatusSnapshot, String> {
+    Ok(state.mobile_portal.set_auto_accept_uploads(enabled).await)
+}
+
+#[tauri::command]
+async fn respond_mobile_client(
+    state: tauri::State<'_, AppState>,
+    client_id: String,
+    approve: bool,
+) -> Result<MobilePortalStatusSnapshot, String> {
+    state.mobile_portal.respond_client(&client_id, approve).await
+}
+
+#[tauri::command]
+async fn revoke_mobile_client(
+    state: tauri::State<'_, AppState>,
+    client_id: String,
+) -> Result<MobilePortalStatusSnapshot, String> {
+    state.mobile_portal.revoke_client(&client_id).await
+}
+
+#[tauri::command]
+async fn respond_mobile_upload_batch(
+    state: tauri::State<'_, AppState>,
+    batch_id: String,
+    approve: bool,
+) -> Result<MobilePortalStatusSnapshot, String> {
+    state
+        .mobile_portal
+        .respond_upload_batch(&batch_id, approve)
+        .await
+}
+
+async fn run_graceful_shutdown(state: &AppState) {
+    if state
+        .shutdown_started
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+
+    let _ = state.shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_millis(2200), async {
+        tokio::join!(
+            state.transfer_manager.cancel_all_for_shutdown(),
+            state.mobile_portal.shutdown(),
+        );
+    })
+    .await;
+
+    let discovery_handle = state
+        .discovery_handle
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take());
+    if let Some(handle) = discovery_handle {
+        let _ = tokio::time::timeout(Duration::from_secs(1), handle.shutdown()).await;
+    }
+
+    state.identity.cleanup_ephemeral_dir();
+}
+
+#[tauri::command]
 async fn confirm_exit(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<(), String> {
     state.allow_force_close.store(true, Ordering::SeqCst);
-    let _ = state.shutdown_tx.send(true);
-    let mgr = Arc::clone(&state.transfer_manager);
-    let _ = tokio::time::timeout(Duration::from_secs(2), mgr.cancel_all_for_shutdown()).await;
+    run_graceful_shutdown(&state).await;
     app.exit(0);
     Ok(())
 }
@@ -509,7 +827,15 @@ async fn pick_files(
             }
         }
     }
-    register_allowed_paths(&state.allowed_send_paths, &path_bufs);
+
+    let allowlist = Arc::clone(&state.allowed_send_paths);
+    let restricted_dir = state.restricted_data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        register_allowed_paths(&allowlist, &path_bufs, Some(&restricted_dir));
+    })
+    .await
+    .map_err(|e| format!("Failed to register selected files: {e}"))?;
+
     Ok(strings)
 }
 
@@ -532,7 +858,15 @@ async fn pick_folder(
         .to_str()
         .map(ToString::to_string)
         .ok_or_else(|| "Selected folder path is not valid UTF-8".to_string())?;
-    register_allowed_paths(&state.allowed_send_paths, &[pb]);
+
+    let allowlist = Arc::clone(&state.allowed_send_paths);
+    let restricted_dir = state.restricted_data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        register_allowed_paths(&allowlist, &[pb], Some(&restricted_dir));
+    })
+    .await
+    .map_err(|e| format!("Failed to register selected folder: {e}"))?;
+
     Ok(Some(path_str))
 }
 
@@ -556,7 +890,8 @@ async fn pick_receive_dir(
         .map(ToString::to_string)
         .ok_or_else(|| "Selected folder path is not valid UTF-8".to_string())?;
 
-    let normalized = ensure_valid_receive_dir(&raw_str).await?;
+    let normalized =
+        ensure_valid_receive_dir(&raw_str, Some(state.restricted_data_dir.as_path())).await?;
     state
         .transfer_manager
         .set_receive_dir(normalized.clone())
@@ -564,7 +899,10 @@ async fn pick_receive_dir(
     Ok(normalized.to_str().map(ToString::to_string))
 }
 
-fn select_default_receive_dir(app: &tauri::App, identity_data_dir: &Path) -> PathBuf {
+fn select_default_receive_dir(
+    app: &tauri::App,
+    restricted_data_dir: &Path,
+) -> (PathBuf, Option<String>) {
     let mut candidates = Vec::new();
     if let Ok(dl) = app.path().download_dir() {
         candidates.push(dl);
@@ -572,17 +910,37 @@ fn select_default_receive_dir(app: &tauri::App, identity_data_dir: &Path) -> Pat
     if let Some(up) = std::env::var_os("USERPROFILE") {
         candidates.push(PathBuf::from(up).join("Downloads"));
     }
-    candidates.push(identity_data_dir.join("Received"));
+    if let Ok(local_app_data) = app.path().local_data_dir() {
+        candidates.push(local_app_data.join("FastTransfer").join("Received"));
+    } else if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(
+            PathBuf::from(local_app_data)
+                .join("FastTransfer")
+                .join("Received"),
+        );
+    }
     candidates.push(std::env::temp_dir().join("FastTransfer"));
 
     for cand in &candidates {
         if let Some(s) = cand.to_str() {
-            if tauri::async_runtime::block_on(ensure_valid_receive_dir(s)).is_ok() {
-                return cand.clone();
+            if let Ok(valid) = tauri::async_runtime::block_on(ensure_valid_receive_dir(
+                s,
+                Some(restricted_data_dir),
+            )) {
+                return (valid, None);
             }
         }
     }
-    candidates.pop().unwrap_or_else(|| PathBuf::from("FastTransfer"))
+
+    let fallback = candidates
+        .pop()
+        .unwrap_or_else(|| PathBuf::from("FastTransfer"));
+    let warning = format!(
+        "Tidak ada folder default penerima yang dapat ditulis; menggunakan '{}'. Silakan pilih folder penerima secara manual di pengaturan.",
+        fallback.display()
+    );
+    eprintln!("[setup] Warning: {warning}");
+    (fallback, Some(warning))
 }
 
 pub fn run() {
@@ -596,6 +954,11 @@ pub fn run() {
                     return Err(e.into());
                 }
             };
+            let restricted_data_dir = strip_verbatim_disk_prefix(
+                &std::fs::canonicalize(&identity.data_dir)
+                    .unwrap_or_else(|_| identity.data_dir.clone()),
+            );
+
             let session_store = match session_store::SessionStore::new(
                 &identity.data_dir,
                 identity.store_key,
@@ -607,7 +970,8 @@ pub fn run() {
                 }
             };
 
-            let default_receive_dir = select_default_receive_dir(app, &identity.data_dir);
+            let (default_receive_dir, startup_warning) =
+                select_default_receive_dir(app, &restricted_data_dir);
             let local_id = identity.device_id.clone();
             let local_pubkey_hex = identity.pubkey_hex.clone();
             let local_name = discovery::detect_hostname();
@@ -634,6 +998,20 @@ pub fn run() {
                 state_seq: Arc::clone(&state_seq),
             });
 
+            if let Some(ref warning) = startup_warning {
+                sink.on_warning(warning);
+            }
+
+            let app_handle_mobile = app.handle().clone();
+            let mobile_portal = Arc::new(MobilePortalManager::new(
+                local_name.clone(),
+                Arc::clone(&transfer_manager),
+                Arc::clone(&sink),
+                Arc::new(move |snapshot| {
+                    let _ = app_handle_mobile.emit("mobile-portal-updated", snapshot);
+                }),
+            ));
+
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
             let port = match tauri::async_runtime::block_on(
@@ -657,23 +1035,9 @@ pub fn run() {
             let local_info = Arc::new(RwLock::new(local_info_snapshot));
             let peers: Arc<RwLock<HashMap<String, PeerEntry>>> =
                 Arc::new(RwLock::new(HashMap::new()));
-            let allowed_send_paths = Arc::new(StdRwLock::new(HashSet::new()));
+            let allowed_send_paths = Arc::new(StdRwLock::new(AllowedPathsStore::new()));
             let discovery_status = Arc::new(StdRwLock::new(None));
             let allow_force_close = Arc::new(AtomicBool::new(false));
-
-            let state = AppState {
-                local_info: Arc::clone(&local_info),
-                peers: Arc::clone(&peers),
-                transfer_manager: Arc::clone(&transfer_manager),
-                sink: Arc::clone(&sink),
-                allowed_send_paths,
-                active_transfers,
-                discovery_status: Arc::clone(&discovery_status),
-                state_seq: Arc::clone(&state_seq),
-                shutdown_tx,
-                allow_force_close,
-            };
-            app.manage(state);
 
             let app_peers = app.handle().clone();
             let seq_peers = Arc::clone(&state_seq);
@@ -681,10 +1045,10 @@ pub fn run() {
             let app_status = app.handle().clone();
             let status_store = Arc::clone(&discovery_status);
 
-            if let Err(e) = discovery::start_discovery(
-                identity,
-                local_info,
-                peers,
+            let discovery_handle = match discovery::start_discovery(
+                identity.clone(),
+                Arc::clone(&local_info),
+                Arc::clone(&peers),
                 shutdown_rx,
                 Arc::new(move |peer_list| {
                     seq_peers.fetch_add(1, Ordering::Relaxed);
@@ -700,30 +1064,71 @@ pub fn run() {
                     let _ = app_status.emit("discovery-status-updated", status);
                 }),
             ) {
-                eprintln!("[setup] Discovery service failed to start: {e}");
-            }
+                Ok(handle) => Some(handle),
+                Err(e) => {
+                    eprintln!("[setup] Discovery service failed to start: {e}");
+                    let err_status = DiscoveryStatusEvent {
+                        mdns_active: false,
+                        udp_listening: false,
+                        udp_degraded: true,
+                        message: Some(format!("Discovery gagal dijalankan: {e}")),
+                    };
+                    if let Ok(mut g) = discovery_status.write() {
+                        *g = Some(err_status.clone());
+                    }
+                    let _ = app.emit("discovery-status-updated", err_status);
+                    None
+                }
+            };
+
+            let state = AppState {
+                local_info,
+                peers,
+                transfer_manager,
+                mobile_portal,
+                sink,
+                identity,
+                restricted_data_dir,
+                allowed_send_paths,
+                active_transfers,
+                discovery_status,
+                discovery_handle: StdMutex::new(discovery_handle),
+                startup_warning: StdRwLock::new(startup_warning),
+                state_seq,
+                shutdown_tx,
+                shutdown_started: AtomicBool::new(false),
+                allow_force_close,
+            };
+            app.manage(state);
 
             Ok(())
         })
         .on_window_event(|window, event| match event {
             WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
                 if let Some(state) = window.try_state::<AppState>() {
-                    register_allowed_paths(&state.allowed_send_paths, paths);
-                    let mut items = Vec::with_capacity(paths.len());
-                    for p in paths {
-                        if let Some(s) = p.to_str() {
-                            let is_dir = std::fs::symlink_metadata(p)
-                                .map(|m| m.is_dir())
-                                .unwrap_or(false);
-                            items.push(DroppedItemInfo {
-                                path: s.to_string(),
-                                is_dir,
-                            });
+                    let allowlist = Arc::clone(&state.allowed_send_paths);
+                    let restricted_dir = state.restricted_data_dir.clone();
+                    let dropped_paths = paths.clone();
+                    let win = window.clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        register_allowed_paths(&allowlist, &dropped_paths, Some(&restricted_dir));
+                        let mut items = Vec::with_capacity(dropped_paths.len());
+                        for p in &dropped_paths {
+                            if let Some(s) = p.to_str() {
+                                let long = to_long_path(p);
+                                let is_dir = std::fs::symlink_metadata(&long)
+                                    .map(|m| m.is_dir())
+                                    .unwrap_or(false);
+                                items.push(DroppedItemInfo {
+                                    path: s.to_string(),
+                                    is_dir,
+                                });
+                            }
                         }
-                    }
-                    if !items.is_empty() {
-                        let _ = window.emit("native-files-dropped", items);
-                    }
+                        if !items.is_empty() {
+                            let _ = win.emit("native-files-dropped", items);
+                        }
+                    });
                 }
             }
             WindowEvent::CloseRequested { api, .. } => {
@@ -735,7 +1140,8 @@ pub fn run() {
                         .active_transfers
                         .read()
                         .map(|g| !g.is_empty())
-                        .unwrap_or(false);
+                        .unwrap_or(false)
+                        || state.transfer_manager.try_has_pending_offers();
                     if has_active {
                         api.prevent_close();
                         let _ = window.emit("close-requested-with-active", ());
@@ -761,6 +1167,15 @@ pub fn run() {
             pick_files,
             pick_folder,
             pick_receive_dir,
+            start_mobile_portal,
+            stop_mobile_portal,
+            get_mobile_portal_status,
+            set_mobile_selected_ip,
+            set_mobile_shared_paths,
+            set_mobile_auto_accept,
+            respond_mobile_client,
+            revoke_mobile_client,
+            respond_mobile_upload_batch,
         ])
         .build(tauri::generate_context!())
         .expect("error while building FastTransfer");
@@ -768,13 +1183,121 @@ pub fn run() {
     app.run(|app_handle, event| {
         if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
             if let Some(state) = app_handle.try_state::<AppState>() {
-                let _ = state.shutdown_tx.send(true);
-                let mgr = Arc::clone(&state.transfer_manager);
-                let _ = tauri::async_runtime::block_on(tokio::time::timeout(
-                    Duration::from_millis(1500),
-                    mgr.cancel_all_for_shutdown(),
-                ));
+                tauri::async_runtime::block_on(run_graceful_shutdown(&state));
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_is_unc_path_and_verbatim_disk() {
+        assert!(!is_unc_path(Path::new(r"\\?\C:\foo")));
+        assert!(!is_unc_path(Path::new(r"C:\foo")));
+        assert!(is_unc_path(Path::new(r"\\?\UNC\srv\share")));
+        assert!(is_unc_path(Path::new(r"\\srv\share")));
+        assert!(is_unc_path(Path::new("//srv/share")));
+        assert!(is_unc_path(Path::new(r"\\.\pipe\fasttransfer")));
+    }
+
+    #[test]
+    fn test_strip_verbatim_disk_prefix() {
+        assert_eq!(
+            strip_verbatim_disk_prefix(Path::new(r"\\?\C:\Users\Test\file.txt")),
+            PathBuf::from(r"C:\Users\Test\file.txt")
+        );
+        assert_eq!(
+            strip_verbatim_disk_prefix(Path::new(r"C:\Users\Test\file.txt")),
+            PathBuf::from(r"C:\Users\Test\file.txt")
+        );
+        assert_eq!(
+            strip_verbatim_disk_prefix(Path::new(r"\\?\UNC\srv\share\file.txt")),
+            PathBuf::from(r"\\?\UNC\srv\share\file.txt")
+        );
+    }
+
+    #[test]
+    fn test_is_restricted_system_dir_protects_data_dir_and_startup() {
+        let data_dir = PathBuf::from(r"C:\Users\Tester\AppData\Local\com.fasttransfer.app");
+        assert!(is_restricted_system_dir(&data_dir, Some(&data_dir)));
+        assert!(is_restricted_system_dir(
+            &data_dir.join("identity.key"),
+            Some(&data_dir)
+        ));
+        assert!(is_restricted_system_dir(
+            Path::new(r"\\?\C:\Users\Tester\AppData\Local\com.fasttransfer.app\sessions\1.json"),
+            Some(&data_dir)
+        ));
+        assert!(!is_restricted_system_dir(
+            Path::new(r"C:\Users\Tester\AppData\Local\FastTransfer\Received"),
+            Some(&data_dir)
+        ));
+
+        #[cfg(windows)]
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let startup = PathBuf::from(appdata)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Start Menu")
+                .join("Programs")
+                .join("Startup");
+            assert!(is_restricted_system_dir(&startup, Some(&data_dir)));
+            assert!(is_restricted_system_dir(
+                &startup.join("payload.lnk"),
+                Some(&data_dir)
+            ));
+        }
+    }
+
+    #[test]
+    fn test_allowed_paths_store_fifo_eviction_and_ancestors_lookup() {
+        let mut store = AllowedPathsStore::new();
+        for i in 0..(MAX_ALLOWED_PATHS + 5) {
+            store.insert(PathBuf::from(format!(r"C:\Allowed\Item_{i}")));
+        }
+        assert_eq!(store.len(), MAX_ALLOWED_PATHS);
+        for i in 0..5 {
+            assert!(!store.contains(Path::new(&format!(r"C:\Allowed\Item_{i}"))));
+        }
+        for i in 5..(MAX_ALLOWED_PATHS + 5) {
+            assert!(store.contains(Path::new(&format!(r"C:\Allowed\Item_{i}"))));
+        }
+
+        let allowed_root = PathBuf::from(r"C:\Allowed\Item_100");
+        let nested = allowed_root.join("sub").join("deep.bin");
+        assert!(nested.ancestors().any(|anc| store.contains(anc)));
+
+        let sibling = PathBuf::from(r"C:\Allowed\Item_100_sibling\deep.bin");
+        assert!(!sibling.ancestors().any(|anc| store.contains(anc)));
+    }
+
+    #[test]
+    fn test_allowlist_uniform_disk_and_verbatim_disk_paths() {
+        let temp_base = std::env::temp_dir().join(format!("ft_lib_test_{}", uuid::Uuid::new_v4()));
+        let sub_dir = temp_base.join("folder");
+        let file_path = sub_dir.join("sample.txt");
+        std::fs::create_dir_all(&sub_dir).expect("create temp dir");
+        std::fs::write(&file_path, b"hello").expect("write sample file");
+
+        let store = Arc::new(StdRwLock::new(AllowedPathsStore::new()));
+        let verbatim_dir = PathBuf::from(format!(r"\\?\{}", sub_dir.display()));
+        register_allowed_paths(&store, &[verbatim_dir], None);
+
+        let disk_file_str = file_path.to_string_lossy().into_owned();
+        let res_disk = is_path_allowlisted(&disk_file_str, &store, None);
+        assert!(res_disk.is_ok(), "disk path should be allowlisted: {res_disk:?}");
+
+        let verbatim_file_str = format!(r"\\?\{}", file_path.display());
+        let res_verbatim = is_path_allowlisted(&verbatim_file_str, &store, None);
+        assert!(
+            res_verbatim.is_ok(),
+            "verbatim disk path should also be allowlisted: {res_verbatim:?}"
+        );
+        assert_eq!(res_disk.unwrap(), res_verbatim.unwrap());
+
+        let _ = std::fs::remove_dir_all(&temp_base);
+    }
 }

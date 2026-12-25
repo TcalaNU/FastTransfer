@@ -4,6 +4,7 @@
 
 use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -20,7 +21,8 @@ pub const STAGING_DIR_NAME: &str = ".ft-tmp";
 
 pub const MAX_CONTROL_FRAME_PAYLOAD: usize = 64 * 1024; // 64 KB cap for control frames
 pub const MAX_OFFER_FRAME_PAYLOAD: usize = 4 * 1024 * 1024; // 4 MB cap for large manifests
-const MAX_REL_PATH_LEN: usize = 512;
+const MAX_CHUNK_POOL_BUFFERS: usize = 32;
+const MAX_REL_PATH_LEN: usize = 4096;
 const MAX_REL_PATH_DEPTH: usize = 32;
 const MAX_SEGMENT_UTF16_LEN: usize = 240;
 
@@ -486,12 +488,92 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ChunkBufferPool {
+    buffers: Arc<Mutex<Vec<Vec<u8>>>>,
+    max_buffers: usize,
+}
+
+impl Default for ChunkBufferPool {
+    fn default() -> Self {
+        Self::new(MAX_CHUNK_POOL_BUFFERS)
+    }
+}
+
+impl ChunkBufferPool {
+    /// Creates a bounded pool holding up to `cap` reusable chunk buffers (capped at 32).
+    pub fn new(cap: usize) -> Self {
+        let max_buffers = cap.min(MAX_CHUNK_POOL_BUFFERS);
+        Self {
+            buffers: Arc::new(Mutex::new(Vec::with_capacity(max_buffers))),
+            max_buffers,
+        }
+    }
+
+    /// Takes a cleared buffer with at least `min_cap` capacity, or allocates a fresh one.
+    pub fn take(&self, min_cap: usize) -> Vec<u8> {
+        let target_cap = min_cap.min(MAX_CHUNK_SIZE);
+        let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(idx) = guard.iter().rposition(|buf| buf.capacity() >= target_cap) {
+            let mut buf = guard.swap_remove(idx);
+            buf.clear();
+            return buf;
+        }
+        if self.max_buffers > 0 && guard.len() >= self.max_buffers {
+            if let Some(mut buf) = guard.pop() {
+                drop(guard);
+                buf.clear();
+                buf.reserve(target_cap);
+                return buf;
+            }
+        }
+        drop(guard);
+        Vec::with_capacity(target_cap)
+    }
+
+    /// Returns a buffer to the pool if space remains and its capacity is within bounds.
+    pub fn put(&self, mut buf: Vec<u8>) {
+        if self.max_buffers == 0 || buf.capacity() == 0 || buf.capacity() > MAX_CHUNK_SIZE {
+            return;
+        }
+        buf.clear();
+        let mut guard = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() < self.max_buffers {
+            guard.push(buf);
+        }
+    }
+}
+
 /// Incrementally reads `len` bytes without upfront large allocation from an untrusted header.
+/// When a pre-sized pooled buffer is provided (after `max_payload_for_tag` validation),
+/// reads directly into its spare capacity without extra reallocations.
 async fn read_exact_incremental<R: AsyncRead + Unpin>(
     reader: &mut R,
     len: usize,
+    pooled_buf: Option<Vec<u8>>,
 ) -> Result<Vec<u8>, ProtocolError> {
-    let mut out = Vec::with_capacity(len.min(64 * 1024));
+    let mut out = match pooled_buf {
+        Some(mut buf) => {
+            buf.clear();
+            buf
+        }
+        None => Vec::with_capacity(len.min(64 * 1024)),
+    };
+
+    if out.capacity() >= len {
+        let mut limited = reader.take(len as u64);
+        while out.len() < len {
+            let n = limited.read_buf(&mut out).await?;
+            if n == 0 {
+                return Err(ProtocolError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "stream closed before full frame payload arrived",
+                )));
+            }
+        }
+        return Ok(out);
+    }
+
     let mut limited = reader.take(len as u64);
     limited.read_to_end(&mut out).await?;
     if out.len() != len {
@@ -503,14 +585,19 @@ async fn read_exact_incremental<R: AsyncRead + Unpin>(
     Ok(out)
 }
 
-pub async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Frame, ProtocolError> {
-    read_frame_bounded(reader, MAX_CHUNK_SIZE, true).await
-}
-
 pub async fn read_frame_bounded<R: AsyncRead + Unpin>(
     reader: &mut R,
     max_chunk_size: usize,
     allow_offer: bool,
+) -> Result<Frame, ProtocolError> {
+    read_frame_bounded_pooled(reader, max_chunk_size, allow_offer, None).await
+}
+
+pub async fn read_frame_bounded_pooled<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_chunk_size: usize,
+    allow_offer: bool,
+    pool: Option<&ChunkBufferPool>,
 ) -> Result<Frame, ProtocolError> {
     let mut header = [0u8; HEADER_LEN];
     reader.read_exact(&mut header).await?;
@@ -532,12 +619,12 @@ pub async fn read_frame_bounded<R: AsyncRead + Unpin>(
 
     match tag {
         TAG_OFFER => {
-            let buf = read_exact_incremental(reader, payload_len).await?;
+            let buf = read_exact_incremental(reader, payload_len, None).await?;
             let offer: OfferPayload = serde_json::from_slice(&buf)?;
             Ok(Frame::Offer(offer))
         }
         TAG_ACCEPT => {
-            let buf = read_exact_incremental(reader, payload_len).await?;
+            let buf = read_exact_incremental(reader, payload_len, None).await?;
             let parsed: AcceptJson<'_> = serde_json::from_slice(&buf)?;
             Ok(Frame::Accept {
                 session_id: parsed.session_id.into_owned(),
@@ -547,7 +634,7 @@ pub async fn read_frame_bounded<R: AsyncRead + Unpin>(
             })
         }
         TAG_REJECT => {
-            let buf = read_exact_incremental(reader, payload_len).await?;
+            let buf = read_exact_incremental(reader, payload_len, None).await?;
             let parsed: RejectJson<'_> = serde_json::from_slice(&buf)?;
             Ok(Frame::Reject {
                 session_id: parsed.session_id.into_owned(),
@@ -556,7 +643,7 @@ pub async fn read_frame_bounded<R: AsyncRead + Unpin>(
             })
         }
         TAG_FILE_START => {
-            let buf = read_exact_incremental(reader, payload_len).await?;
+            let buf = read_exact_incremental(reader, payload_len, None).await?;
             let parsed: FileStartJson<'_> = serde_json::from_slice(&buf)?;
             Ok(Frame::FileStart {
                 file_index: parsed.file_index,
@@ -574,7 +661,8 @@ pub async fn read_frame_bounded<R: AsyncRead + Unpin>(
             reader.read_exact(&mut offset_bytes).await?;
             let offset = u64::from_be_bytes(offset_bytes);
             let data_len = payload_len - 8;
-            let payload = read_exact_incremental(reader, data_len).await?;
+            let pooled_buf = pool.map(|p| p.take(data_len));
+            let payload = read_exact_incremental(reader, data_len, pooled_buf).await?;
             Ok(Frame::Chunk { offset, payload })
         }
         TAG_FILE_END => {
@@ -594,28 +682,28 @@ pub async fn read_frame_bounded<R: AsyncRead + Unpin>(
             })
         }
         TAG_PAUSE => {
-            let buf = read_exact_incremental(reader, payload_len).await?;
+            let buf = read_exact_incremental(reader, payload_len, None).await?;
             let parsed: SessionIdJson<'_> = serde_json::from_slice(&buf)?;
             Ok(Frame::Pause {
                 session_id: parsed.session_id.into_owned(),
             })
         }
         TAG_UNPAUSE => {
-            let buf = read_exact_incremental(reader, payload_len).await?;
+            let buf = read_exact_incremental(reader, payload_len, None).await?;
             let parsed: SessionIdJson<'_> = serde_json::from_slice(&buf)?;
             Ok(Frame::Unpause {
                 session_id: parsed.session_id.into_owned(),
             })
         }
         TAG_HEARTBEAT => {
-            let buf = read_exact_incremental(reader, payload_len).await?;
+            let buf = read_exact_incremental(reader, payload_len, None).await?;
             let parsed: SessionIdJson<'_> = serde_json::from_slice(&buf)?;
             Ok(Frame::Heartbeat {
                 session_id: parsed.session_id.into_owned(),
             })
         }
         TAG_RESUME_REQ => {
-            let buf = read_exact_incremental(reader, payload_len).await?;
+            let buf = read_exact_incremental(reader, payload_len, None).await?;
             let parsed: ResumeReqJson<'_> = serde_json::from_slice(&buf)?;
             Ok(Frame::ResumeReq {
                 session_id: parsed.session_id.into_owned(),
@@ -655,7 +743,7 @@ pub async fn read_frame_bounded<R: AsyncRead + Unpin>(
             })
         }
         TAG_CANCEL => {
-            let buf = read_exact_incremental(reader, payload_len).await?;
+            let buf = read_exact_incremental(reader, payload_len, None).await?;
             let parsed: CancelJson<'_> = serde_json::from_slice(&buf)?;
             Ok(Frame::Cancel {
                 session_id: parsed.session_id.into_owned(),
@@ -674,7 +762,7 @@ pub async fn read_frame_bounded<R: AsyncRead + Unpin>(
             Ok(Frame::VerifyOk { file_index })
         }
         TAG_VERIFY_ERR => {
-            let buf = read_exact_incremental(reader, payload_len).await?;
+            let buf = read_exact_incremental(reader, payload_len, None).await?;
             let parsed: VerifyErrJson<'_> = serde_json::from_slice(&buf)?;
             Ok(Frame::VerifyErr {
                 file_index: parsed.file_index,
@@ -857,6 +945,73 @@ mod tests {
 
         let ok = sanitize_relative_path("Folder/sub/file (1).txt").unwrap();
         assert_eq!(ok, Path::new("Folder").join("sub").join("file (1).txt"));
+
+        // Long relative paths (> 512 up to 4096) are allowed when segment and depth limits hold.
+        let deep_long = vec!["a".repeat(200); 10].join("/");
+        assert!(deep_long.len() > 512 && deep_long.len() <= 4096);
+        assert!(sanitize_relative_path(&deep_long).is_ok());
+
+        let too_long = vec!["a".repeat(200); 21].join("/");
+        assert!(too_long.len() > 4096);
+        assert!(sanitize_relative_path(&too_long).is_err());
+    }
+
+    #[tokio::test]
+    async fn chunk_buffer_pool_reuses_allocations_and_respects_bounds() {
+        let pool = ChunkBufferPool::new(2);
+        let (mut client, mut server) = duplex(2 * 1024 * 1024);
+
+        let chunk1 = vec![0x11u8; CHUNK_SIZE];
+        let chunk2 = vec![0x22u8; CHUNK_SIZE];
+        let send_task = tokio::spawn(async move {
+            write_chunk_slice(&mut client, 0, &chunk1).await.unwrap();
+            write_chunk_slice(&mut client, CHUNK_SIZE as u64, &chunk2)
+                .await
+                .unwrap();
+        });
+
+        let payload1 = match read_frame_bounded_pooled(&mut server, CHUNK_SIZE, false, Some(&pool))
+            .await
+            .unwrap()
+        {
+            Frame::Chunk { offset, payload } => {
+                assert_eq!(offset, 0);
+                assert_eq!(payload.len(), CHUNK_SIZE);
+                payload
+            }
+            _ => panic!("expected Chunk"),
+        };
+        let ptr1 = payload1.as_ptr();
+        let cap1 = payload1.capacity();
+        assert!(cap1 >= CHUNK_SIZE);
+        pool.put(payload1);
+
+        let payload2 = match read_frame_bounded_pooled(&mut server, CHUNK_SIZE, false, Some(&pool))
+            .await
+            .unwrap()
+        {
+            Frame::Chunk { offset, payload } => {
+                assert_eq!(offset, CHUNK_SIZE as u64);
+                assert_eq!(payload.len(), CHUNK_SIZE);
+                assert_eq!(payload[0], 0x22);
+                payload
+            }
+            _ => panic!("expected Chunk"),
+        };
+        assert_eq!(payload2.as_ptr(), ptr1);
+        assert_eq!(payload2.capacity(), cap1);
+
+        // Pool respects capacity bound of 2 buffers.
+        let b1 = pool.take(1024);
+        let b2 = pool.take(1024);
+        let b3 = pool.take(1024);
+        pool.put(payload2);
+        pool.put(b1);
+        pool.put(b2);
+        pool.put(b3);
+        assert_eq!(pool.buffers.lock().unwrap().len(), 2);
+
+        send_task.await.unwrap();
     }
 
     #[tokio::test]
