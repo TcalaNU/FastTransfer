@@ -21,6 +21,8 @@ pub const STAGING_DIR_NAME: &str = ".ft-tmp";
 
 pub const MAX_CONTROL_FRAME_PAYLOAD: usize = 64 * 1024; // 64 KB cap for control frames
 pub const MAX_OFFER_FRAME_PAYLOAD: usize = 4 * 1024 * 1024; // 4 MB cap for large manifests
+pub const MAX_TEXT_CHARS: usize = 10_000;
+pub const MAX_TEXT_FRAME_PAYLOAD: usize = 96 * 1024; // Handles 10,000 multi-byte UTF-8 chars + JSON escaping
 const MAX_CHUNK_POOL_BUFFERS: usize = 32;
 const MAX_REL_PATH_LEN: usize = 4096;
 const MAX_REL_PATH_DEPTH: usize = 32;
@@ -42,6 +44,8 @@ const TAG_VERIFY_OK: u8 = 0x0B;
 const TAG_VERIFY_ERR: u8 = 0x0C;
 const TAG_UNPAUSE: u8 = 0x0D;
 const TAG_HEARTBEAT: u8 = 0x0E;
+pub const TAG_TEXT_MSG: u8 = 0x0F;
+pub const TAG_TEXT_ACK: u8 = 0x10;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProtocolError {
@@ -95,6 +99,22 @@ fn default_protocol_version() -> u16 {
 
 fn default_chunk_size_u32() -> u32 {
     CHUNK_SIZE as u32
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TextMessagePayload {
+    pub message_id: String,
+    pub sender_name: String,
+    pub text: String,
+    pub sent_at_unix: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TextAckPayload {
+    pub message_id: String,
+    pub accepted: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -154,6 +174,31 @@ pub enum Frame {
         file_index: u32,
         message: String,
     },
+    TextMessage(TextMessagePayload),
+    TextAck(TextAckPayload),
+}
+
+impl Frame {
+    pub fn tag(&self) -> u8 {
+        match self {
+            Frame::Offer(_) => TAG_OFFER,
+            Frame::Accept { .. } => TAG_ACCEPT,
+            Frame::Reject { .. } => TAG_REJECT,
+            Frame::FileStart { .. } => TAG_FILE_START,
+            Frame::Chunk { .. } => TAG_CHUNK,
+            Frame::FileEnd { .. } => TAG_FILE_END,
+            Frame::Pause { .. } => TAG_PAUSE,
+            Frame::Unpause { .. } => TAG_UNPAUSE,
+            Frame::Heartbeat { .. } => TAG_HEARTBEAT,
+            Frame::ResumeReq { .. } => TAG_RESUME_REQ,
+            Frame::ResumeAck { .. } => TAG_RESUME_ACK,
+            Frame::Cancel { .. } => TAG_CANCEL,
+            Frame::VerifyOk { .. } => TAG_VERIFY_OK,
+            Frame::VerifyErr { .. } => TAG_VERIFY_ERR,
+            Frame::TextMessage(_) => TAG_TEXT_MSG,
+            Frame::TextAck(_) => TAG_TEXT_ACK,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -220,8 +265,11 @@ fn max_payload_for_tag(tag: u8, max_chunk_size: usize) -> Result<usize, Protocol
     match tag {
         TAG_OFFER => Ok(MAX_OFFER_FRAME_PAYLOAD),
         TAG_CHUNK => Ok(chunk_cap),
+        TAG_TEXT_MSG => Ok(MAX_TEXT_FRAME_PAYLOAD),
         TAG_ACCEPT | TAG_REJECT | TAG_FILE_START | TAG_PAUSE | TAG_UNPAUSE | TAG_HEARTBEAT
-        | TAG_RESUME_REQ | TAG_CANCEL | TAG_VERIFY_ERR => Ok(MAX_CONTROL_FRAME_PAYLOAD),
+        | TAG_RESUME_REQ | TAG_CANCEL | TAG_VERIFY_ERR | TAG_TEXT_ACK => {
+            Ok(MAX_CONTROL_FRAME_PAYLOAD)
+        }
         TAG_FILE_END => Ok(36),
         TAG_RESUME_ACK => Ok(45),
         TAG_VERIFY_OK => Ok(4),
@@ -485,6 +533,8 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
             )
             .await
         }
+        Frame::TextMessage(payload) => write_json_frame(writer, TAG_TEXT_MSG, payload).await,
+        Frame::TextAck(payload) => write_json_frame(writer, TAG_TEXT_ACK, payload).await,
     }
 }
 
@@ -769,6 +819,16 @@ pub async fn read_frame_bounded_pooled<R: AsyncRead + Unpin>(
                 message: parsed.message.into_owned(),
             })
         }
+        TAG_TEXT_MSG => {
+            let buf = read_exact_incremental(reader, payload_len, None).await?;
+            let parsed: TextMessagePayload = serde_json::from_slice(&buf)?;
+            Ok(Frame::TextMessage(parsed))
+        }
+        TAG_TEXT_ACK => {
+            let buf = read_exact_incremental(reader, payload_len, None).await?;
+            let parsed: TextAckPayload = serde_json::from_slice(&buf)?;
+            Ok(Frame::TextAck(parsed))
+        }
         other => Err(ProtocolError::UnknownFrameType(other)),
     }
 }
@@ -798,6 +858,21 @@ pub fn sanitize_display_name(raw: &str, fallback: &str, max_len: usize) -> Strin
     } else {
         cleaned.trim().to_string()
     }
+}
+
+pub fn sanitize_text_message(raw: &str) -> Result<String, String> {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let cleaned: String = normalized
+        .chars()
+        .filter(|&c| c == '\n' || c == '\t' || !is_bidi_or_control_char(c))
+        .collect();
+    if cleaned.trim().is_empty() {
+        return Err("Teks tidak boleh kosong".to_string());
+    }
+    if cleaned.chars().count() > MAX_TEXT_CHARS {
+        return Err("Panjang teks melebihi batas 10.000 karakter".to_string());
+    }
+    Ok(cleaned)
 }
 
 fn is_windows_reserved_name(segment: &str) -> bool {
@@ -1097,5 +1172,98 @@ mod tests {
             Frame::FileEnd { .. }
         ));
         send_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn text_message_and_ack_frame_roundtrip() {
+        let (mut client, mut server) = duplex(256 * 1024);
+
+        let text_msg = TextMessagePayload {
+            message_id: "msg-123".to_string(),
+            sender_name: "Laptop-A".to_string(),
+            text: "Halo\tFastTransfer!\nBaris 2: <script>alert(\"ok\")</script> 🚀".to_string(),
+            sent_at_unix: 1_700_000_000,
+        };
+        let text_ack_ok = TextAckPayload {
+            message_id: "msg-123".to_string(),
+            accepted: true,
+            reason: None,
+        };
+        let text_ack_err = TextAckPayload {
+            message_id: "msg-456".to_string(),
+            accepted: false,
+            reason: Some("rejected".to_string()),
+        };
+
+        let frames = vec![
+            Frame::TextMessage(text_msg.clone()),
+            Frame::TextAck(text_ack_ok.clone()),
+            Frame::TextAck(text_ack_err.clone()),
+        ];
+        assert_eq!(frames[0].tag(), TAG_TEXT_MSG);
+        assert_eq!(frames[1].tag(), TAG_TEXT_ACK);
+
+        let send_task = tokio::spawn(async move {
+            for f in &frames {
+                write_frame(&mut client, f).await.unwrap();
+            }
+        });
+
+        match read_frame_bounded(&mut server, CHUNK_SIZE, true).await.unwrap() {
+            Frame::TextMessage(got) => assert_eq!(got, text_msg),
+            _ => panic!("expected TextMessage"),
+        }
+        match read_frame_bounded(&mut server, CHUNK_SIZE, false).await.unwrap() {
+            Frame::TextAck(got) => assert_eq!(got, text_ack_ok),
+            _ => panic!("expected TextAck"),
+        }
+        match read_frame_bounded(&mut server, CHUNK_SIZE, false).await.unwrap() {
+            Frame::TextAck(got) => assert_eq!(got, text_ack_err),
+            _ => panic!("expected TextAck"),
+        }
+        send_task.await.unwrap();
+
+        // Ensure 10,000 multi-byte UTF-8 chars fit under MAX_TEXT_FRAME_PAYLOAD.
+        let big_text = "🚀".repeat(MAX_TEXT_CHARS);
+        let big_payload = TextMessagePayload {
+            message_id: "msg-big".to_string(),
+            sender_name: "Peer".to_string(),
+            text: big_text,
+            sent_at_unix: 1_700_000_001,
+        };
+        let encoded = serde_json::to_vec(&big_payload).unwrap();
+        assert!(encoded.len() <= MAX_TEXT_FRAME_PAYLOAD);
+    }
+
+    #[test]
+    fn sanitize_text_message_rules() {
+        // Normalizes CRLF/CR, preserves \n, \t, quotes, and HTML-like tags without escaping.
+        let raw = "Satu\r\nDua\tTiga\r\"Empat\" & <script>alert('x')</script>";
+        let cleaned = sanitize_text_message(raw).unwrap();
+        assert_eq!(
+            cleaned,
+            "Satu\nDua\tTiga\n\"Empat\" & <script>alert('x')</script>"
+        );
+
+        // Strips NUL, BiDi overrides, and other control chars while keeping \n and \t.
+        let dirty = "Hi\0 \u{202E}evil\u{2066}\x07\n\tWorld";
+        let cleaned_dirty = sanitize_text_message(dirty).unwrap();
+        assert_eq!(cleaned_dirty, "Hi evil\n\tWorld");
+
+        // Rejects empty or whitespace/control-only input.
+        assert_eq!(
+            sanitize_text_message("   \r\n\t\0\u{202E}  ").unwrap_err(),
+            "Teks tidak boleh kosong"
+        );
+
+        // Accepts exactly 10,000 chars and rejects 10,001 chars.
+        let exact = "a".repeat(MAX_TEXT_CHARS);
+        assert!(sanitize_text_message(&exact).is_ok());
+
+        let too_many = "a".repeat(MAX_TEXT_CHARS + 1);
+        assert_eq!(
+            sanitize_text_message(&too_many).unwrap_err(),
+            "Panjang teks melebihi batas 10.000 karakter"
+        );
     }
 }

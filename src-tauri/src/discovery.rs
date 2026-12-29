@@ -26,7 +26,7 @@ pub const UDP_BROADCAST_PORT: u16 = 45888;
 pub const PEER_TTL_SECS: u64 = 10;
 
 const BEACON_MAGIC: &str = "FTV3_BEACON";
-const BEACON_CAPS: &str = "tls13,block-root-v3";
+const BEACON_CAPS: &str = "tls13,block-root-v3,text-v1";
 const BROADCAST_INTERVAL_SECS: u64 = 2;
 const INTERFACE_POLL_INTERVAL_SECS: u64 = 4;
 const REAPER_INTERVAL_SECS: u64 = 2;
@@ -46,6 +46,8 @@ pub struct PeerInfo {
     pub pubkey_hex: String,
     #[serde(default)]
     pub protocol_version: u16,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
     pub last_seen_unix: u64,
 }
 
@@ -86,6 +88,7 @@ struct UdpBeacon {
 #[derive(Debug, Clone)]
 pub struct PeerEntry {
     pub info: PeerInfo,
+    pub capabilities: Vec<String>,
     pub mdns_active: bool,
     pub last_udp_seen_unix: Option<u64>,
     pub last_mdns_seen_unix: Option<u64>,
@@ -426,6 +429,17 @@ fn collect_interface_snapshot() -> InterfaceSnapshot {
     }
 }
 
+fn parse_capabilities(raw: &str) -> Vec<String> {
+    let mut caps = Vec::new();
+    for item in raw.split(',') {
+        let trimmed = item.trim();
+        if !trimmed.is_empty() && !caps.iter().any(|c| c == trimmed) {
+            caps.push(trimmed.to_string());
+        }
+    }
+    caps
+}
+
 fn canonical_beacon_message(
     id: &str,
     name: &str,
@@ -483,7 +497,7 @@ fn build_signed_beacon_payload(
         ip: ip.to_string(),
         port,
         protocol_version: PROTOCOL_VERSION,
-        capabilities: vec!["tls13".to_string(), "block-root-v3".to_string()],
+        capabilities: parse_capabilities(BEACON_CAPS),
         pubkey_hex: identity.pubkey_hex.clone(),
         sig_hex,
     };
@@ -537,6 +551,7 @@ fn parse_and_verify_udp_beacon(
         port: beacon.port,
         pubkey_hex: beacon.pubkey_hex,
         protocol_version: beacon.protocol_version,
+        capabilities: parse_capabilities(&caps),
         last_seen_unix: now_unix,
     })
 }
@@ -1215,6 +1230,7 @@ fn start_mdns(
                                 port,
                                 pubkey_hex: pk_hex.to_string(),
                                 protocol_version: ver,
+                                capabilities: parse_capabilities(caps),
                                 last_seen_unix: now_unix_secs(),
                             };
                             upsert_peer(&peers, peer, PeerSource::Mdns, &on_peers_changed).await;
@@ -1352,6 +1368,7 @@ async fn upsert_peer(
                     || ex.info.port != peer.port
                     || ex.info.pubkey_hex != peer.pubkey_hex
                     || ex.info.protocol_version != peer.protocol_version
+                    || ex.info.capabilities != peer.capabilities
             }
             None => true,
         };
@@ -1369,10 +1386,12 @@ async fn upsert_peer(
             ),
         };
 
+        let capabilities = peer.capabilities.clone();
         guard.insert(
             peer.id.clone(),
             PeerEntry {
                 info: peer,
+                capabilities,
                 mdns_active,
                 last_udp_seen_unix,
                 last_mdns_seen_unix,
@@ -1546,6 +1565,42 @@ mod tests {
         assert_eq!(parsed.ip, "192.168.1.50");
         assert_eq!(parsed.port, 45889);
         assert_eq!(parsed.protocol_version, PROTOCOL_VERSION);
+        assert_eq!(
+            parsed.capabilities,
+            vec![
+                "tls13".to_string(),
+                "block-root-v3".to_string(),
+                "text-v1".to_string(),
+            ]
+        );
+        assert!(parsed.capabilities.iter().any(|c| c == "text-v1"));
+
+        // Older v3 peer without text-v1 capability remains compatible.
+        let older_caps = "tls13,block-root-v3";
+        let older_msg = canonical_beacon_message(
+            &identity.device_id,
+            "Laptop-Old",
+            "192.168.1.50",
+            45889,
+            PROTOCOL_VERSION,
+            older_caps,
+        );
+        let older_beacon = UdpBeacon {
+            magic: BEACON_MAGIC.to_string(),
+            id: identity.device_id.clone(),
+            name: "Laptop-Old".to_string(),
+            ip: "192.168.1.50".to_string(),
+            port: 45889,
+            protocol_version: PROTOCOL_VERSION,
+            capabilities: parse_capabilities(older_caps),
+            pubkey_hex: identity.pubkey_hex.clone(),
+            sig_hex: bytes_to_hex(&identity.sign(older_msg.as_bytes())),
+        };
+        let older_bytes = serde_json::to_vec(&older_beacon).unwrap();
+        let older_parsed =
+            parse_and_verify_udp_beacon(&older_bytes, src_ok, "other-device", 1234)
+                .expect("older v3 beacon without text-v1 must remain compatible");
+        assert_eq!(older_parsed.capabilities, vec!["tls13", "block-root-v3"]);
 
         // Source IP mismatch must be rejected even with a valid signature.
         let src_mismatch = SocketAddr::from((Ipv4Addr::new(192, 168, 1, 99), 45888));
@@ -1588,6 +1643,7 @@ mod tests {
             port: 45889,
             pubkey_hex: String::new(),
             protocol_version: 2,
+            capabilities: Vec::new(),
             last_seen_unix: 1000,
         };
         upsert_peer(&peers, legacy, PeerSource::Udp, &cb).await;
@@ -1601,6 +1657,7 @@ mod tests {
             port: 45889,
             pubkey_hex: "aa".repeat(32),
             protocol_version: 3,
+            capabilities: parse_capabilities(BEACON_CAPS),
             last_seen_unix: 1000,
         };
         upsert_peer(&peers, udp_v3, PeerSource::Udp, &cb).await;
@@ -1614,6 +1671,7 @@ mod tests {
             port: 45889,
             pubkey_hex: "aa".repeat(32),
             protocol_version: 3,
+            capabilities: parse_capabilities("tls13, block-root-v3, text-v1"),
             last_seen_unix: 1005,
         };
         upsert_peer(&peers, mdns_fresh, PeerSource::Mdns, &cb).await;
@@ -1621,6 +1679,8 @@ mod tests {
             let guard = peers.read().await;
             let entry = guard.get("peer-1").unwrap();
             assert_eq!(entry.info.ip, "192.168.1.50");
+            assert!(entry.capabilities.iter().any(|c| c == "text-v1"));
+            assert_eq!(entry.info.capabilities, entry.capabilities);
             assert!(entry.mdns_active);
             assert_eq!(entry.last_udp_seen_unix, Some(1000));
             assert_eq!(entry.last_mdns_seen_unix, Some(1005));
@@ -1634,6 +1694,7 @@ mod tests {
             port: 45889,
             pubkey_hex: "aa".repeat(32),
             protocol_version: 3,
+            capabilities: parse_capabilities(BEACON_CAPS),
             last_seen_unix: 1020,
         };
         upsert_peer(&peers, mdns_after_ttl, PeerSource::Mdns, &cb).await;
@@ -1656,6 +1717,7 @@ mod tests {
                 port: 45889,
                 pubkey_hex: "11".repeat(32),
                 protocol_version: 3,
+                capabilities: parse_capabilities(BEACON_CAPS),
                 last_seen_unix: 1000,
             },
             PeerSource::Udp,
@@ -1671,6 +1733,7 @@ mod tests {
                 port: 45889,
                 pubkey_hex: "11".repeat(32),
                 protocol_version: 3,
+                capabilities: parse_capabilities(BEACON_CAPS),
                 last_seen_unix: 1001,
             },
             PeerSource::Mdns,
@@ -1707,8 +1770,10 @@ mod tests {
                         port: reachable_port,
                         pubkey_hex: "22".repeat(32),
                         protocol_version: 3,
+                        capabilities: parse_capabilities(BEACON_CAPS),
                         last_seen_unix: now.saturating_sub(60),
                     },
+                    capabilities: parse_capabilities(BEACON_CAPS),
                     mdns_active: true,
                     last_udp_seen_unix: None,
                     last_mdns_seen_unix: Some(now.saturating_sub(60)),
@@ -1724,8 +1789,10 @@ mod tests {
                         port: closed_port,
                         pubkey_hex: "33".repeat(32),
                         protocol_version: 3,
+                        capabilities: parse_capabilities(BEACON_CAPS),
                         last_seen_unix: now.saturating_sub(60),
                     },
+                    capabilities: parse_capabilities(BEACON_CAPS),
                     mdns_active: true,
                     last_udp_seen_unix: None,
                     last_mdns_seen_unix: Some(now.saturating_sub(60)),

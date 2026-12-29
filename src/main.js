@@ -26,6 +26,7 @@ import {
   handleIncomingRequestAction,
   handleMobileBatchAction,
   handleMobileClientAction,
+  openTextWindow,
   removePendingRequestLocal,
   removeQueueItem,
   removeSpecificPathsFromQueue,
@@ -44,6 +45,7 @@ import {
   updateMobilePortalUI,
   updatePeers,
   updateSendButton,
+  updateTextChatBadge,
 } from "./js/ui.js";
 
 function isDropAllowed() {
@@ -190,6 +192,14 @@ async function setupTauriListeners() {
 
     await register("mobile-portal-updated", (event) => {
       updateMobilePortalUI(event.payload);
+    });
+
+    await register("text-chat-updated", (event) => {
+      updateTextChatBadge(event.payload);
+    });
+
+    await register("text-message-toast", (event) => {
+      showTextMessageToast(event.payload);
     });
 
     await register("native-files-dropped", async (event) => {
@@ -409,6 +419,116 @@ async function setupTauriListeners() {
   }
 }
 
+function showTextMessageToast(payload) {
+  if (!payload || !dom.toastContainer) return;
+
+  const senderName = String(payload.sender_name || "Perangkat LAN");
+  const preview = String(payload.preview || "");
+  const deviceId = typeof payload.device_id === "string" ? payload.device_id : null;
+
+  const toastEl = document.createElement("div");
+  toastEl.className =
+    "toast-enter pointer-events-auto flex items-start gap-2.5 p-3 rounded-xl bg-slate-900/95 backdrop-blur-md border border-indigo-500/40 shadow-xl shadow-black/40 text-xs text-slate-100";
+
+  const iconWrap = document.createElement("span");
+  iconWrap.className =
+    "w-7 h-7 rounded-lg bg-indigo-500/15 text-indigo-400 flex items-center justify-center shrink-0 mt-0.5";
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("class", "w-4 h-4");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  path.setAttribute("d", "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z");
+  svg.appendChild(path);
+  iconWrap.appendChild(svg);
+
+  const body = document.createElement("div");
+  body.className = "flex-1 min-w-0 space-y-1";
+
+  const titleEl = document.createElement("p");
+  titleEl.className = "text-xs font-semibold text-white truncate";
+  titleEl.textContent = `Pesan dari ${senderName}`;
+
+  const previewEl = document.createElement("p");
+  previewEl.className = "text-[11px] text-slate-300 leading-relaxed break-words line-clamp-2";
+  previewEl.textContent = preview;
+
+  body.appendChild(titleEl);
+  if (preview) {
+    body.appendChild(previewEl);
+  }
+
+  const actions = document.createElement("div");
+  actions.className = "flex items-center gap-1 shrink-0";
+
+  const openBtn = document.createElement("button");
+  openBtn.type = "button";
+  openBtn.className =
+    "px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition-colors";
+  openBtn.textContent = "Buka";
+
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className =
+    "text-slate-500 hover:text-slate-300 p-1 rounded transition-colors";
+  closeBtn.setAttribute("aria-label", "Tutup notifikasi");
+  const closeSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  closeSvg.setAttribute("class", "w-3.5 h-3.5");
+  closeSvg.setAttribute("viewBox", "0 0 24 24");
+  closeSvg.setAttribute("fill", "none");
+  closeSvg.setAttribute("stroke", "currentColor");
+  closeSvg.setAttribute("stroke-width", "2");
+  closeSvg.setAttribute("stroke-linecap", "round");
+  closeSvg.setAttribute("stroke-linejoin", "round");
+  const l1 = document.createElementNS("http://www.w3.org/2000/svg", "line");
+  l1.setAttribute("x1", "18");
+  l1.setAttribute("y1", "6");
+  l1.setAttribute("x2", "6");
+  l1.setAttribute("y2", "18");
+  const l2 = document.createElementNS("http://www.w3.org/2000/svg", "line");
+  l2.setAttribute("x1", "6");
+  l2.setAttribute("y1", "6");
+  l2.setAttribute("x2", "18");
+  l2.setAttribute("y2", "18");
+  closeSvg.appendChild(l1);
+  closeSvg.appendChild(l2);
+  closeBtn.appendChild(closeSvg);
+
+  let removed = false;
+  const remove = () => {
+    if (removed) return;
+    removed = true;
+    toastEl.style.opacity = "0";
+    toastEl.style.transform = "translateY(6px)";
+    toastEl.style.transition = "opacity 160ms ease, transform 160ms ease";
+    window.setTimeout(() => toastEl.remove(), 170);
+  };
+
+  openBtn.addEventListener("click", () => {
+    remove();
+    void openTextWindow(deviceId);
+  });
+  closeBtn.addEventListener("click", remove);
+
+  actions.appendChild(openBtn);
+  actions.appendChild(closeBtn);
+
+  toastEl.appendChild(iconWrap);
+  toastEl.appendChild(body);
+  toastEl.appendChild(actions);
+
+  dom.toastContainer.appendChild(toastEl);
+  while (dom.toastContainer.children.length > 5) {
+    dom.toastContainer.firstElementChild?.remove();
+  }
+
+  window.setTimeout(remove, 6000);
+}
+
 function closeExitConfirmModal() {
   dom.exitConfirmModal.classList.add("hidden");
   const prev = state.previousExitFocus;
@@ -458,6 +578,7 @@ function bindUIEvents() {
   dom.tabSend.addEventListener("click", () => setMode("send"));
   dom.tabReceive.addEventListener("click", () => setMode("receive"));
   dom.tabMobile?.addEventListener("click", () => setMode("mobile"));
+  dom.btnOpenTextWindow?.addEventListener("click", () => void openTextWindow(null));
   dom.btnModalGoReceive.addEventListener("click", () => setMode("receive"));
 
   dom.btnPickFiles.addEventListener("click", async () => {
@@ -527,9 +648,28 @@ function bindUIEvents() {
   });
 
   dom.peerList.addEventListener("click", (e) => {
+    const textBtn = e.target.closest('[data-action="open-text"]');
+    if (textBtn) {
+      e.stopPropagation();
+      const peerId = textBtn.getAttribute("data-peer-id");
+      if (peerId) void openTextWindow(peerId);
+      return;
+    }
     const btn = e.target.closest("[data-peer-id]");
     if (!btn) return;
     const peerId = btn.getAttribute("data-peer-id");
+    state.selectedPeerId = state.selectedPeerId === peerId ? null : peerId;
+    renderPeers();
+    updateSendButton();
+  });
+
+  dom.peerList.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    if (e.target.closest('[data-action="open-text"]')) return;
+    const card = e.target.closest("[data-peer-id]");
+    if (!card) return;
+    e.preventDefault();
+    const peerId = card.getAttribute("data-peer-id");
     state.selectedPeerId = state.selectedPeerId === peerId ? null : peerId;
     renderPeers();
     updateSendButton();
@@ -714,6 +854,12 @@ function bindUIEvents() {
   });
 
   dom.mobileClientsList?.addEventListener("click", (e) => {
+    const textBtn = e.target.closest('[data-client-action="text"]');
+    if (textBtn) {
+      const clientId = textBtn.getAttribute("data-client-id");
+      if (clientId) void openTextWindow(clientId);
+      return;
+    }
     const clientBtn = e.target.closest("[data-mobile-client-action]");
     if (clientBtn) {
       const action = clientBtn.getAttribute("data-mobile-client-action");
@@ -930,6 +1076,15 @@ async function init() {
     }
   } catch {
     // Mobile portal status optional during early startup
+  }
+
+  try {
+    const textSnap = await safeInvoke("get_text_chat_snapshot");
+    if (textSnap) {
+      updateTextChatBadge(textSnap);
+    }
+  } catch {
+    // Text chat snapshot optional during early startup
   }
 
   if (state.mode === "landing" && state.transfers.size > 0) {

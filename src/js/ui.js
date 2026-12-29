@@ -272,6 +272,29 @@ export function updatePeers(peerArray) {
   updateSendButton();
 }
 
+export function updateTextChatBadge(snapshot) {
+  const count = Math.max(0, Number(snapshot?.total_unread) || 0);
+  state.textUnreadCount = count;
+  if (dom.textUnreadBadge && dom.textUnreadCount) {
+    dom.textUnreadBadge.classList.toggle("hidden", count === 0);
+    dom.textUnreadCount.textContent = count > 99 ? "99+" : String(count);
+  }
+}
+
+export async function openTextWindow(targetDeviceId = null) {
+  if (!hasInvoke()) return;
+  try {
+    const snap = await safeInvoke("open_text_window", {
+      targetDeviceId: targetDeviceId ?? null,
+    });
+    if (snap) {
+      updateTextChatBadge(snap);
+    }
+  } catch (err) {
+    showToast(`Gagal membuka jendela Kirim Teks: ${extractErrorMessage(err)}`, "error");
+  }
+}
+
 export function renderPeers() {
   const count = state.peers.length;
   dom.peerCountBadge.textContent = `${count} online`;
@@ -291,10 +314,11 @@ export function renderPeers() {
         : "bg-slate-950/55 border-slate-800/85 hover:border-slate-700 hover:bg-slate-900/90 cursor-pointer";
 
       return `
-        <button
-          type="button"
+        <div
+          role="button"
+          tabindex="0"
           data-peer-id="${escapeHtml(peer.id)}"
-          class="w-full text-left p-3 rounded-xl border transition-all duration-150 flex items-center justify-between gap-3 ${cardClasses}"
+          class="w-full text-left p-3 rounded-xl border transition-all duration-150 flex items-center justify-between gap-2.5 ${cardClasses}"
           aria-pressed="${selected}"
         >
           <div class="flex items-center gap-3 min-w-0">
@@ -317,7 +341,17 @@ export function renderPeers() {
               <p class="text-[11px] font-mono text-slate-400 truncate mt-0.5">${escapeHtml(peer.ip)}:${escapeHtml(peer.port)}</p>
             </div>
           </div>
-          <div class="shrink-0">
+          <div class="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              data-action="open-text"
+              data-peer-id="${escapeHtml(peer.id)}"
+              class="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium bg-slate-800 hover:bg-indigo-600/90 hover:text-white hover:border-indigo-500/60 text-slate-300 border border-slate-700/80 transition-colors shrink-0"
+              title="Kirim teks ke ${escapeHtml(peer.name || "perangkat ini")}"
+            >
+              <svg class="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+              <span>Teks</span>
+            </button>
             ${
               selected
                 ? `<span class="w-5 h-5 rounded-full bg-indigo-500 text-white flex items-center justify-center">
@@ -326,7 +360,7 @@ export function renderPeers() {
                 : `<span class="w-5 h-5 rounded-full border border-slate-700 block"></span>`
             }
           </div>
-        </button>
+        </div>
       `;
     })
     .join("");
@@ -1009,15 +1043,27 @@ function renderMobileClientsAndBatches() {
               <p class="text-[11px] font-mono text-slate-400 truncate">${ip}</p>
             </div>
           </div>
-          <button
-            type="button"
-            data-mobile-client-action="revoke"
-            data-client-id="${cid}"
-            ${busy ? "disabled" : ""}
-            class="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-slate-800 hover:bg-rose-500/20 hover:text-rose-300 hover:border-rose-500/40 text-slate-300 border border-slate-700/80 transition-colors shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
-          >
-            Putuskan
-          </button>
+          <div class="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              data-client-action="text"
+              data-client-id="${cid}"
+              ${busy ? "disabled" : ""}
+              class="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium bg-slate-800 hover:bg-indigo-600/90 hover:text-white hover:border-indigo-500/60 text-slate-200 border border-slate-700/80 transition-colors shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
+              title="Kirim teks ke HP ini"
+            >
+              Teks
+            </button>
+            <button
+              type="button"
+              data-mobile-client-action="revoke"
+              data-client-id="${cid}"
+              ${busy ? "disabled" : ""}
+              class="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-slate-800 hover:bg-rose-500/20 hover:text-rose-300 hover:border-rose-500/40 text-slate-300 border border-slate-700/80 transition-colors shrink-0 disabled:opacity-50 disabled:cursor-not-allowed"
+            >
+              Putuskan
+            </button>
+          </div>
         </div>
       `;
     }

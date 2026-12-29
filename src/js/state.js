@@ -66,6 +66,7 @@ export const state = {
   isSyncingMobileShare: false,
   busyMobileClients: new Set(),
   busyMobileBatches: new Set(),
+  textUnreadCount: 0,
 };
 
 export function addBoundedTombstone(set, value, max = MAX_TOMBSTONES) {
@@ -89,6 +90,9 @@ export const dom = {
   receiveBadgeCount: document.getElementById("receive-badge-count"),
   mobileBadge: document.getElementById("mobile-badge"),
   mobileBadgeCount: document.getElementById("mobile-badge-count"),
+  btnOpenTextWindow: document.getElementById("btn-open-text-window"),
+  textUnreadBadge: document.getElementById("text-unread-badge"),
+  textUnreadCount: document.getElementById("text-unread-count"),
   headerDeviceName: document.getElementById("header-device-name"),
   headerDeviceAddr: document.getElementById("header-device-addr"),
 

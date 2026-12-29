@@ -6,9 +6,11 @@ pub mod crypto;
 pub mod discovery;
 pub mod protocol;
 pub mod session_store;
+pub mod text_chat;
 pub mod transfer;
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
@@ -19,12 +21,15 @@ use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 use tokio::sync::{watch, RwLock};
 
-use crate::discovery::{DiscoveryHandle, DiscoveryStatusEvent, LocalDeviceInfo, PeerEntry, PeerInfo};
+use crate::discovery::{
+    now_unix_secs, DiscoveryHandle, DiscoveryStatusEvent, LocalDeviceInfo, PeerEntry, PeerInfo,
+};
+use crate::text_chat::{TextChatSnapshot, TextChatStore, TextDeviceKind};
 use crate::transfer::mobile::{MobilePortalManager, MobilePortalStatusSnapshot};
 use crate::transfer::{
-    is_windows_reparse_or_symlink_path, to_long_path, IncomingTransferRequestEvent,
-    TransferCompletedEvent, TransferErrorEvent, TransferEventSink, TransferManager,
-    TransferProgressEvent, TransferStatus,
+    is_windows_reparse_or_symlink_path, to_long_path, IncomingTextEvent,
+    IncomingTransferRequestEvent, TransferCompletedEvent, TransferErrorEvent, TransferEventSink,
+    TransferManager, TransferProgressEvent, TransferStatus,
 };
 
 const MAX_ALLOWED_PATHS: usize = 50_000;
@@ -90,6 +95,7 @@ pub struct AppState {
     pub peers: Arc<RwLock<HashMap<String, PeerEntry>>>,
     pub transfer_manager: Arc<TransferManager>,
     pub mobile_portal: Arc<MobilePortalManager>,
+    pub text_chat: Arc<TextChatStore>,
     pub sink: Arc<dyn TransferEventSink>,
     pub identity: crypto::DeviceIdentity,
     pub restricted_data_dir: PathBuf,
@@ -115,10 +121,64 @@ pub struct LocalInfoResponse {
     pub auto_accept: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TextToastEvent {
+    pub device_id: String,
+    pub sender_name: String,
+    pub device_kind: String,
+    pub preview: String,
+    pub sent_at_unix: u64,
+}
+
+fn emit_text_toast(
+    app: &tauri::AppHandle,
+    text_chat: &TextChatStore,
+    device_id: &str,
+    sender_name: &str,
+    device_kind: &str,
+    raw_text: &str,
+    sent_at_unix: u64,
+) {
+    let text_win_focused = text_chat.is_window_visible()
+        && app
+            .get_webview_window("text-window")
+            .and_then(|w| w.is_focused().ok())
+            .unwrap_or(false);
+    if text_win_focused {
+        return;
+    }
+
+    const TOAST_PREVIEW_MAX_CHARS: usize = 80;
+    let normalized: String = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = normalized.chars();
+    let head: String = chars.by_ref().take(TOAST_PREVIEW_MAX_CHARS).collect();
+    let preview = if chars.next().is_some() {
+        let trimmed: String = head
+            .chars()
+            .take(TOAST_PREVIEW_MAX_CHARS.saturating_sub(1))
+            .collect();
+        format!("{trimmed}…")
+    } else {
+        head
+    };
+
+    let payload = TextToastEvent {
+        device_id: device_id.to_string(),
+        sender_name: sender_name.to_string(),
+        device_kind: device_kind.to_string(),
+        preview,
+        sent_at_unix,
+    };
+    if let Err(e) = app.emit_to("main", "text-message-toast", payload) {
+        eprintln!("[ipc] Failed to emit text-message-toast: {e}");
+    }
+}
+
 struct TauriEventSink {
     app: tauri::AppHandle,
     active_transfers: ActiveTransferMap,
     state_seq: Arc<AtomicU64>,
+    text_chat: Arc<TextChatStore>,
 }
 
 impl TransferEventSink for TauriEventSink {
@@ -197,6 +257,38 @@ impl TransferEventSink for TauriEventSink {
         if let Err(e) = self.app.emit("transfer-error", event) {
             eprintln!("[ipc] Failed to emit transfer-error: {e}");
         }
+    }
+
+    fn on_text_received(&self, event: IncomingTextEvent) {
+        let (snapshot, _, _) = self.text_chat.append_incoming(
+            &event.sender_id,
+            &event.sender_name,
+            TextDeviceKind::Pc,
+            &event.sender_ip,
+            &event.message_id,
+            event.text.clone(),
+            event.sent_at_unix,
+        );
+        if let Err(e) = self.app.emit("text-chat-updated", snapshot) {
+            eprintln!("[ipc] Failed to emit text-chat-updated: {e}");
+        }
+        emit_text_toast(
+            &self.app,
+            &self.text_chat,
+            &event.sender_id,
+            &event.sender_name,
+            "pc",
+            &event.text,
+            event.sent_at_unix,
+        );
+    }
+
+    fn is_text_peer_blocked(&self, peer_id: &str) -> bool {
+        self.text_chat.is_blocked(peer_id)
+    }
+
+    fn check_and_record_text_rate(&self, peer_id: &str) -> bool {
+        self.text_chat.check_and_record_rate_limit(peer_id)
     }
 }
 
@@ -770,6 +862,191 @@ async fn respond_mobile_upload_batch(
         .await
 }
 
+#[tauri::command]
+async fn open_text_window(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    target_device_id: Option<String>,
+) -> Result<TextChatSnapshot, String> {
+    state.text_chat.set_window_visible(true);
+
+    let snapshot = if target_device_id.is_some() {
+        state.text_chat.select_device(target_device_id)
+    } else {
+        let current = state.text_chat.snapshot();
+        if let Some(sel) = current.selected_device_id {
+            state.text_chat.mark_thread_read(&sel)
+        } else {
+            current
+        }
+    };
+
+    let _ = app.emit("text-chat-updated", &snapshot);
+
+    if let Some(win) = app.get_webview_window("text-window") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    } else {
+        tauri::WebviewWindowBuilder::new(
+            &app,
+            "text-window",
+            tauri::WebviewUrl::App("text.html".into()),
+        )
+        .title("FastTransfer — Kirim Teks")
+        .inner_size(760.0, 540.0)
+        .min_inner_size(600.0, 440.0)
+        .disable_drag_drop_handler()
+        .build()
+        .map_err(|e| format!("Gagal membuka jendela teks: {e}"))?;
+    }
+
+    Ok(snapshot)
+}
+
+#[tauri::command]
+async fn get_text_chat_snapshot(
+    state: tauri::State<'_, AppState>,
+) -> Result<TextChatSnapshot, String> {
+    Ok(state.text_chat.snapshot())
+}
+
+#[tauri::command]
+async fn select_text_thread(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    device_id: Option<String>,
+) -> Result<TextChatSnapshot, String> {
+    let snapshot = state.text_chat.select_device(device_id);
+    let _ = app.emit("text-chat-updated", &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+async fn set_text_peer_blocked(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    device_id: String,
+    blocked: bool,
+) -> Result<TextChatSnapshot, String> {
+    let snapshot = state.text_chat.set_blocked(&device_id, blocked);
+    let _ = app.emit("text-chat-updated", &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+async fn clear_text_thread(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    device_id: String,
+) -> Result<TextChatSnapshot, String> {
+    let snapshot = state.text_chat.clear_thread(&device_id);
+    let _ = app.emit("text-chat-updated", &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+async fn send_text_message(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    device_id: String,
+    device_kind: TextDeviceKind,
+    text: String,
+) -> Result<TextChatSnapshot, String> {
+    let cleaned = protocol::sanitize_text_message(&text)?;
+    let message_id = uuid::Uuid::new_v4().to_string();
+    let sent_at_unix = now_unix_secs();
+
+    let snapshot = match device_kind {
+        TextDeviceKind::Pc => {
+            let (peer_pubkey, target_addr, peer_name, peer_ip, has_text_cap) = {
+                let peers = state.peers.read().await;
+                let entry = peers
+                    .get(&device_id)
+                    .ok_or_else(|| "Perangkat tidak ditemukan atau sedang offline".to_string())?;
+                let pubkey = crypto::hex_to_bytes::<32>(&entry.info.pubkey_hex)
+                    .map_err(|e| format!("Kunci publik perangkat tujuan tidak valid: {e}"))?;
+                if crypto::device_id_from_pubkey(&pubkey) != device_id {
+                    return Err("Identitas perangkat tujuan tidak cocok".to_string());
+                }
+                let ip: IpAddr = entry
+                    .info
+                    .ip
+                    .parse()
+                    .map_err(|_| "Alamat IP perangkat tujuan tidak valid".to_string())?;
+                let addr = SocketAddr::new(ip, entry.info.port);
+                let has_cap = entry.capabilities.iter().any(|c| c == "text-v1")
+                    || entry.info.capabilities.iter().any(|c| c == "text-v1");
+                (
+                    pubkey,
+                    addr,
+                    entry.info.name.clone(),
+                    entry.info.ip.clone(),
+                    has_cap,
+                )
+            };
+
+            if !has_text_cap {
+                return Err(
+                    "Perangkat tujuan masih versi lama dan belum mendukung Kirim Teks."
+                        .to_string(),
+                );
+            }
+
+            let local_name = { state.local_info.read().await.name.clone() };
+            state
+                .transfer_manager
+                .send_text_message(
+                    peer_pubkey,
+                    target_addr.ip(),
+                    target_addr.port(),
+                    local_name,
+                    message_id.clone(),
+                    cleaned.clone(),
+                    sent_at_unix,
+                )
+                .await?;
+
+            state.text_chat.append_outgoing(
+                &device_id,
+                &peer_name,
+                TextDeviceKind::Pc,
+                &peer_ip,
+                &message_id,
+                cleaned,
+                sent_at_unix,
+            )
+        }
+        TextDeviceKind::Mobile => {
+            state
+                .mobile_portal
+                .send_text_to_client(&device_id, message_id.clone(), cleaned.clone(), sent_at_unix)
+                .await?;
+
+            let status = state.mobile_portal.status().await;
+            let (device_label, peer_ip) = status
+                .clients
+                .into_iter()
+                .find(|c| c.client_id == device_id)
+                .map(|c| (c.device_label, c.peer_ip))
+                .unwrap_or_else(|| ("Browser HP".to_string(), String::new()));
+
+            state.text_chat.append_outgoing(
+                &device_id,
+                &device_label,
+                TextDeviceKind::Mobile,
+                &peer_ip,
+                &message_id,
+                cleaned,
+                sent_at_unix,
+            )
+        }
+    };
+
+    let _ = app.emit("text-chat-updated", &snapshot);
+    Ok(snapshot)
+}
+
 async fn run_graceful_shutdown(state: &AppState) {
     if state
         .shutdown_started
@@ -803,6 +1080,12 @@ async fn run_graceful_shutdown(state: &AppState) {
 #[tauri::command]
 async fn confirm_exit(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<(), String> {
     state.allow_force_close.store(true, Ordering::SeqCst);
+    state.text_chat.set_window_visible(false);
+    for (label, w) in app.webview_windows() {
+        if label != "main" {
+            let _ = w.destroy();
+        }
+    }
     run_graceful_shutdown(&state).await;
     app.exit(0);
     Ok(())
@@ -992,10 +1275,12 @@ pub fn run() {
 
             let active_transfers = Arc::new(StdRwLock::new(HashMap::new()));
             let state_seq = Arc::new(AtomicU64::new(1));
+            let text_chat = Arc::new(TextChatStore::new());
             let sink: Arc<dyn TransferEventSink> = Arc::new(TauriEventSink {
                 app: app.handle().clone(),
                 active_transfers: Arc::clone(&active_transfers),
                 state_seq: Arc::clone(&state_seq),
+                text_chat: Arc::clone(&text_chat),
             });
 
             if let Some(ref warning) = startup_warning {
@@ -1011,6 +1296,33 @@ pub fn run() {
                     let _ = app_handle_mobile.emit("mobile-portal-updated", snapshot);
                 }),
             ));
+
+            let app_handle_text = app.handle().clone();
+            let text_chat_mobile = Arc::clone(&text_chat);
+            mobile_portal.set_text_handler(Arc::new(move |msg| {
+                if text_chat_mobile.is_blocked(&msg.client_id) {
+                    return;
+                }
+                let (snapshot, _, _) = text_chat_mobile.append_incoming(
+                    &msg.client_id,
+                    &msg.device_label,
+                    TextDeviceKind::Mobile,
+                    &msg.peer_ip,
+                    &msg.message_id,
+                    msg.text.clone(),
+                    msg.sent_at_unix,
+                );
+                let _ = app_handle_text.emit("text-chat-updated", snapshot);
+                emit_text_toast(
+                    &app_handle_text,
+                    &text_chat_mobile,
+                    &msg.client_id,
+                    &msg.device_label,
+                    "mobile",
+                    &msg.text,
+                    msg.sent_at_unix,
+                );
+            }));
 
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -1086,6 +1398,7 @@ pub fn run() {
                 peers,
                 transfer_manager,
                 mobile_portal,
+                text_chat,
                 sink,
                 identity,
                 restricted_data_dir,
@@ -1105,6 +1418,9 @@ pub fn run() {
         })
         .on_window_event(|window, event| match event {
             WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
+                if window.label() != "main" {
+                    return;
+                }
                 if let Some(state) = window.try_state::<AppState>() {
                     let allowlist = Arc::clone(&state.allowed_send_paths);
                     let restricted_dir = state.restricted_data_dir.clone();
@@ -1131,20 +1447,57 @@ pub fn run() {
                     });
                 }
             }
+            WindowEvent::Focused(true) => {
+                if window.label() == "text-window" {
+                    if let Some(state) = window.try_state::<AppState>() {
+                        if state.text_chat.is_window_visible() {
+                            if let Some(sel) = state.text_chat.snapshot().selected_device_id {
+                                let snap = state.text_chat.mark_thread_read(&sel);
+                                let _ = window.app_handle().emit("text-chat-updated", snap);
+                            }
+                        }
+                    }
+                }
+            }
             WindowEvent::CloseRequested { api, .. } => {
                 if let Some(state) = window.try_state::<AppState>() {
-                    if state.allow_force_close.load(Ordering::SeqCst) {
+                    if window.label() == "text-window" {
+                        if !state.allow_force_close.load(Ordering::SeqCst)
+                            && !state.shutdown_started.load(Ordering::SeqCst)
+                        {
+                            api.prevent_close();
+                            state.text_chat.set_window_visible(false);
+                            let _ = window.hide();
+                        }
                         return;
                     }
-                    let has_active = state
-                        .active_transfers
-                        .read()
-                        .map(|g| !g.is_empty())
-                        .unwrap_or(false)
-                        || state.transfer_manager.try_has_pending_offers();
-                    if has_active {
-                        api.prevent_close();
-                        let _ = window.emit("close-requested-with-active", ());
+                    if window.label() == "main" {
+                        if state.allow_force_close.load(Ordering::SeqCst) {
+                            state.text_chat.set_window_visible(false);
+                            for (label, w) in window.app_handle().webview_windows() {
+                                if label != "main" {
+                                    let _ = w.destroy();
+                                }
+                            }
+                            return;
+                        }
+                        let has_active = state
+                            .active_transfers
+                            .read()
+                            .map(|g| !g.is_empty())
+                            .unwrap_or(false)
+                            || state.transfer_manager.try_has_pending_offers();
+                        if has_active {
+                            api.prevent_close();
+                            let _ = window.emit("close-requested-with-active", ());
+                        } else {
+                            state.text_chat.set_window_visible(false);
+                            for (label, w) in window.app_handle().webview_windows() {
+                                if label != "main" {
+                                    let _ = w.destroy();
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1176,6 +1529,12 @@ pub fn run() {
             respond_mobile_client,
             revoke_mobile_client,
             respond_mobile_upload_batch,
+            open_text_window,
+            get_text_chat_snapshot,
+            select_text_thread,
+            set_text_peer_blocked,
+            clear_text_thread,
+            send_text_message,
         ])
         .build(tauri::generate_context!())
         .expect("error while building FastTransfer");

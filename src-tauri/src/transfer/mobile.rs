@@ -2,7 +2,7 @@
 //!
 //! FastTransfer v3 — by TcalaNU (https://github.com/TcalaNU)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::io::{ErrorKind, SeekFrom};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -35,7 +35,8 @@ use crate::discovery::{
     LanInterfaceInfo,
 };
 use crate::protocol::{
-    sanitize_display_name, sanitize_relative_path, FileManifestEntry, CHUNK_SIZE,
+    sanitize_display_name, sanitize_relative_path, sanitize_text_message, FileManifestEntry,
+    CHUNK_SIZE, MAX_TEXT_FRAME_PAYLOAD,
 };
 
 use super::fs_ops;
@@ -59,6 +60,11 @@ const AUTH_LOCKOUT_SECS: u64 = 60;
 const STOP_DRAIN_TIMEOUT_MS: u64 = 1500;
 const HEADER_READ_TIMEOUT_SECS: u64 = 15;
 const TINY_RANGE_PROBE_LIMIT: u64 = 4096;
+pub const MAX_MOBILE_TEXT_MSGS: usize = 200;
+const TEXT_RATE_WINDOW_SHORT_SECS: u64 = 5;
+const TEXT_RATE_MAX_SHORT: usize = 10;
+const TEXT_RATE_WINDOW_LONG_SECS: u64 = 60;
+const TEXT_RATE_MAX_LONG: usize = 60;
 
 const MOBILE_PORTAL_HTML: &str = include_str!("../mobile_portal.html");
 const PORTAL_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
@@ -71,6 +77,7 @@ const RFC5987_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'~');
 
 type RespBody = BoxBody<Bytes, std::io::Error>;
+type MobileTextHandler = Arc<dyn Fn(MobileIncomingText) + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -129,12 +136,79 @@ pub struct MobilePortalStatusSnapshot {
     pub pending_upload_batches: Vec<MobileUploadBatchRequest>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MobileTextMessage {
+    pub seq: u64,
+    pub id: String,
+    pub direction: String, // "from_pc" | "from_phone"
+    pub text: String,
+    pub sent_at_unix: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct MobileIncomingText {
+    pub client_id: String,
+    pub peer_ip: String,
+    pub device_label: String,
+    pub message_id: String,
+    pub text: String,
+    pub sent_at_unix: u64,
+}
+
+#[derive(Clone, Default)]
+struct TextRateLimiter {
+    timestamps: VecDeque<Instant>,
+}
+
+impl TextRateLimiter {
+    fn check_and_record(&mut self, now: Instant) -> Result<(), ()> {
+        let long_window = Duration::from_secs(TEXT_RATE_WINDOW_LONG_SECS);
+        while let Some(&front) = self.timestamps.front() {
+            if now.duration_since(front) >= long_window {
+                self.timestamps.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.timestamps.len() >= TEXT_RATE_MAX_LONG {
+            return Err(());
+        }
+        let short_window = Duration::from_secs(TEXT_RATE_WINDOW_SHORT_SECS);
+        let short_count = self
+            .timestamps
+            .iter()
+            .rev()
+            .take_while(|&&ts| now.duration_since(ts) < short_window)
+            .count();
+        if short_count >= TEXT_RATE_MAX_SHORT {
+            return Err(());
+        }
+        self.timestamps.push_back(now);
+        Ok(())
+    }
+
+    fn clear(&mut self) {
+        self.timestamps.clear();
+    }
+}
+
 #[derive(Clone)]
 struct ClientSession {
     info: MobileClientInfo,
     peer_ip_addr: IpAddr,
     session_token: String,
     csrf_token: String,
+    text_messages: VecDeque<MobileTextMessage>,
+    text_rate_limiter: TextRateLimiter,
+}
+
+impl ClientSession {
+    fn push_text_message(&mut self, msg: MobileTextMessage) {
+        while self.text_messages.len() >= MAX_MOBILE_TEXT_MSGS {
+            self.text_messages.pop_front();
+        }
+        self.text_messages.push_back(msg);
+    }
 }
 
 #[derive(Clone)]
@@ -206,6 +280,7 @@ struct PortalState {
     clients: Vec<ClientSession>,
     upload_batches: Vec<UploadBatchRecord>,
     auth_rate_limits: HashMap<IpAddr, AuthRateLimitEntry>,
+    next_text_seq: u64,
     stop_tx: Option<watch::Sender<bool>>,
     accept_handle: Option<tokio::task::JoinHandle<()>>,
 }
@@ -226,6 +301,7 @@ impl PortalState {
             clients: Vec::new(),
             upload_batches: Vec::new(),
             auth_rate_limits: HashMap::new(),
+            next_text_seq: 0,
             stop_tx: None,
             accept_handle: None,
         }
@@ -270,6 +346,7 @@ pub struct MobilePortalManager {
     transfer_manager: Arc<TransferManager>,
     sink: Arc<dyn TransferEventSink>,
     status_cb: Arc<dyn Fn(MobilePortalStatusSnapshot) + Send + Sync>,
+    text_cb: StdMutex<Option<MobileTextHandler>>,
     state: RwLock<PortalState>,
     lifecycle_lock: Mutex<()>,
     conn_semaphore: Arc<Semaphore>,
@@ -293,6 +370,7 @@ impl MobilePortalManager {
             transfer_manager,
             sink,
             status_cb,
+            text_cb: StdMutex::new(None),
             state: RwLock::new(PortalState::new()),
             lifecycle_lock: Mutex::new(()),
             conn_semaphore: Arc::new(Semaphore::new(MAX_MOBILE_CONNECTIONS)),
@@ -302,6 +380,11 @@ impl MobilePortalManager {
             active_transfers: Arc::new(StdMutex::new(HashMap::new())),
             active_part_paths: Arc::new(StdMutex::new(HashMap::new())),
         }
+    }
+
+    pub fn set_text_handler(&self, cb: Arc<dyn Fn(MobileIncomingText) + Send + Sync>) {
+        let mut guard = self.text_cb.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(cb);
     }
 
     fn emit_snapshot(&self, snapshot: &MobilePortalStatusSnapshot) {
@@ -419,6 +502,7 @@ impl MobilePortalManager {
             state.clients.clear();
             state.upload_batches.clear();
             state.auth_rate_limits.clear();
+            state.next_text_seq = 0;
             state.stop_tx = Some(stop_tx);
             state.accept_handle = Some(accept_handle);
             state.to_snapshot(interfaces)
@@ -495,6 +579,7 @@ impl MobilePortalManager {
             state.clients.clear();
             state.upload_batches.clear();
             state.auth_rate_limits.clear();
+            state.next_text_seq = 0;
             state.to_snapshot(interfaces)
         };
 
@@ -606,6 +691,8 @@ impl MobilePortalManager {
                 MobileClientStatus::Rejected
             };
             if !approve {
+                client.text_messages.clear();
+                client.text_rate_limiter.clear();
                 for batch in &mut state.upload_batches {
                     if batch.request.client_id == client_id
                         && batch.request.status == MobileClientStatus::Pending
@@ -638,6 +725,8 @@ impl MobilePortalManager {
                 return Err(format!("Perangkat ponsel '{client_id}' tidak ditemukan"));
             };
             client.info.status = MobileClientStatus::Rejected;
+            client.text_messages.clear();
+            client.text_rate_limiter.clear();
             for batch in &mut state.upload_batches {
                 if batch.request.client_id == client_id
                     && batch.request.status == MobileClientStatus::Pending
@@ -710,6 +799,46 @@ impl MobilePortalManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         !guard.is_empty()
+    }
+
+    pub async fn send_text_to_client(
+        &self,
+        client_id: &str,
+        message_id: String,
+        text: String,
+        sent_at_unix: u64,
+    ) -> Result<(), String> {
+        let cleaned = sanitize_text_message(&text)?;
+        let trimmed_id = message_id.trim();
+        let msg_id = if trimmed_id.is_empty() {
+            Uuid::new_v4().to_string()
+        } else if trimmed_id.len() > 128 {
+            return Err("ID pesan terlalu panjang".to_string());
+        } else {
+            trimmed_id.to_string()
+        };
+
+        let mut state = self.state.write().await;
+        if !state.active {
+            return Err("Perangkat HP belum diizinkan atau sudah terputus".to_string());
+        }
+        let Some(client_idx) = state.clients.iter().position(|c| {
+            c.info.client_id == client_id && c.info.status == MobileClientStatus::Approved
+        }) else {
+            return Err("Perangkat HP belum diizinkan atau sudah terputus".to_string());
+        };
+
+        state.next_text_seq = state.next_text_seq.saturating_add(1);
+        let seq = state.next_text_seq;
+        let msg = MobileTextMessage {
+            seq,
+            id: msg_id,
+            direction: "from_pc".to_string(),
+            text: cleaned,
+            sent_at_unix,
+        };
+        state.clients[client_idx].push_text_message(msg);
+        Ok(())
     }
 }
 
@@ -871,6 +1000,24 @@ struct ErrorJson<'a> {
     status: Option<&'a str>,
 }
 
+#[derive(Deserialize)]
+struct MobileTextPostJson {
+    #[serde(default)]
+    message_id: String,
+    text: String,
+}
+
+#[derive(Serialize)]
+struct MobileTextListResponseJson {
+    latest_seq: u64,
+    messages: Vec<MobileTextMessage>,
+}
+
+#[derive(Serialize)]
+struct MobileTextPostResponseJson {
+    message: MobileTextMessage,
+}
+
 impl MobilePortalManager {
     async fn handle_http_request(
         self: &Arc<Self>,
@@ -908,6 +1055,11 @@ impl MobilePortalManager {
             (Method::POST, "/api/upload") => {
                 self.handle_upload(req, peer_ip, stop_rx).await
             }
+            (Method::GET, "/api/text") => {
+                self.handle_text_get(req.headers(), peer_ip, query.as_deref())
+                    .await
+            }
+            (Method::POST, "/api/text") => self.handle_text_post(req, peer_ip).await,
             (Method::GET | Method::HEAD, p) if p.starts_with("/api/files/") => {
                 let is_head = *req.method() == Method::HEAD;
                 let idx_str = &p["/api/files/".len()..];
@@ -1056,6 +1208,8 @@ impl MobilePortalManager {
                         peer_ip_addr: peer_ip,
                         session_token: session_token.clone(),
                         csrf_token: csrf_token.clone(),
+                        text_messages: VecDeque::new(),
+                        text_rate_limiter: TextRateLimiter::default(),
                     });
 
                     let interfaces = list_usable_lan_interfaces();
@@ -1279,6 +1433,178 @@ impl MobilePortalManager {
                 pc_name: Some(&self.pc_name),
             },
         )
+    }
+
+    async fn handle_text_get(
+        &self,
+        headers: &HeaderMap,
+        peer_ip: IpAddr,
+        query: Option<&str>,
+    ) -> Response<RespBody> {
+        let (client, _) = match self
+            .authenticate_session(headers, peer_ip, true, false)
+            .await
+        {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+
+        let since_seq = match extract_query_param(query, "since_seq") {
+            Some(raw) => match raw.parse::<u64>() {
+                Ok(v) => v,
+                Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid since_seq", None),
+            },
+            None => 0,
+        };
+
+        let (latest_seq, messages) = {
+            let state = self.state.read().await;
+            let Some(session) = state
+                .clients
+                .iter()
+                .find(|c| c.info.client_id == client.info.client_id)
+            else {
+                return json_error(StatusCode::UNAUTHORIZED, "Invalid session", Some("unauthorized"));
+            };
+            let latest_seq = session.text_messages.back().map(|m| m.seq).unwrap_or(0);
+            let messages = session
+                .text_messages
+                .iter()
+                .filter(|m| m.seq > since_seq)
+                .cloned()
+                .collect();
+            (latest_seq, messages)
+        };
+
+        json_response(
+            StatusCode::OK,
+            &MobileTextListResponseJson {
+                latest_seq,
+                messages,
+            },
+        )
+    }
+
+    async fn handle_text_post(
+        &self,
+        req: Request<Incoming>,
+        peer_ip: IpAddr,
+    ) -> Response<RespBody> {
+        let (client, _) = match self
+            .authenticate_session(req.headers(), peer_ip, true, true)
+            .await
+        {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+
+        let body_bytes = match read_bounded_body(req.into_body(), MAX_TEXT_FRAME_PAYLOAD).await {
+            Ok(b) => b,
+            Err(status) => return json_error(status, "Invalid text request body", None),
+        };
+
+        let parsed: MobileTextPostJson = match serde_json::from_slice(&body_bytes) {
+            Ok(p) => p,
+            Err(_) => return json_error(StatusCode::BAD_REQUEST, "Malformed text JSON", None),
+        };
+
+        let trimmed_id = parsed.message_id.trim();
+        let message_id = if trimmed_id.is_empty() {
+            Uuid::new_v4().to_string()
+        } else if trimmed_id.len() > 128 {
+            return json_error(StatusCode::BAD_REQUEST, "Invalid message_id", None);
+        } else {
+            trimmed_id.to_string()
+        };
+
+        enum TextPostOutcome {
+            Stored(MobileTextMessage, MobileIncomingText),
+            NotApproved(MobileClientStatus),
+            Unauthorized,
+            RateLimited,
+            InvalidText(String),
+        }
+
+        let outcome = {
+            let mut state = self.state.write().await;
+            if !state.active {
+                TextPostOutcome::Unauthorized
+            } else if let Some(client_idx) = state
+                .clients
+                .iter()
+                .position(|c| c.info.client_id == client.info.client_id)
+            {
+                let status = state.clients[client_idx].info.status;
+                if status != MobileClientStatus::Approved {
+                    TextPostOutcome::NotApproved(status)
+                } else if state.clients[client_idx]
+                    .text_rate_limiter
+                    .check_and_record(Instant::now())
+                    .is_err()
+                {
+                    TextPostOutcome::RateLimited
+                } else {
+                    match sanitize_text_message(&parsed.text) {
+                        Err(err) => TextPostOutcome::InvalidText(err),
+                        Ok(cleaned) => {
+                            state.next_text_seq = state.next_text_seq.saturating_add(1);
+                            let seq = state.next_text_seq;
+                            let sent_at_unix = now_unix_secs();
+                            let msg = MobileTextMessage {
+                                seq,
+                                id: message_id.clone(),
+                                direction: "from_phone".to_string(),
+                                text: cleaned.clone(),
+                                sent_at_unix,
+                            };
+                            let peer_ip_str = state.clients[client_idx].info.peer_ip.clone();
+                            let device_label = state.clients[client_idx].info.device_label.clone();
+                            state.clients[client_idx].push_text_message(msg.clone());
+                            let incoming = MobileIncomingText {
+                                client_id: client.info.client_id.clone(),
+                                peer_ip: peer_ip_str,
+                                device_label,
+                                message_id,
+                                text: cleaned,
+                                sent_at_unix,
+                            };
+                            TextPostOutcome::Stored(msg, incoming)
+                        }
+                    }
+                }
+            } else {
+                TextPostOutcome::Unauthorized
+            }
+        };
+
+        match outcome {
+            TextPostOutcome::Unauthorized => json_error(
+                StatusCode::UNAUTHORIZED,
+                "Invalid session",
+                Some("unauthorized"),
+            ),
+            TextPostOutcome::NotApproved(status) => json_error(
+                StatusCode::FORBIDDEN,
+                "Client is not approved",
+                Some(client_status_str(status)),
+            ),
+            TextPostOutcome::RateLimited => json_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Terlalu banyak pesan, tunggu sebentar",
+                None,
+            ),
+            TextPostOutcome::InvalidText(err) => json_error(StatusCode::BAD_REQUEST, &err, None),
+            TextPostOutcome::Stored(msg, incoming) => {
+                let cb = {
+                    let guard = self.text_cb.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.clone()
+                };
+                if let Some(handler) = cb {
+                    handler(incoming);
+                }
+                json_response(StatusCode::OK, &MobileTextPostResponseJson { message: msg })
+            }
+        }
     }
 
     async fn handle_upload_batch_post(
@@ -3246,6 +3572,210 @@ mod tests {
         .await;
         assert_eq!(ok_upload.status, 200);
         assert_eq!(std::fs::read(recv.0.join("doc.txt")).unwrap(), b"test");
+
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn text_sync_endpoints_auth_validation_rate_limit_and_revoke() {
+        let recv = TempDirGuard::new("ft_mob_recv_text");
+        let (mgr, _sink, _id_dir) = build_test_manager(recv.0.clone());
+
+        let incoming_log: Arc<StdMutex<Vec<MobileIncomingText>>> =
+            Arc::new(StdMutex::new(Vec::new()));
+        let log_clone = Arc::clone(&incoming_log);
+        mgr.set_text_handler(Arc::new(move |ev| {
+            log_clone.lock().unwrap().push(ev);
+        }));
+
+        let snap = mgr.start(None).await.unwrap();
+        let port = snap.port;
+        let token = extract_qr_token(&snap.url);
+
+        // Auth -> Pending
+        let auth_body = serde_json::to_vec(&serde_json::json!({ "token": token })).unwrap();
+        let auth_resp = send_raw_http(
+            port,
+            "POST",
+            "/api/auth",
+            &[("Content-Type", "application/json")],
+            &auth_body,
+        )
+        .await;
+        assert_eq!(auth_resp.status, 200);
+        let auth_json: serde_json::Value = serde_json::from_slice(&auth_resp.body).unwrap();
+        let csrf = auth_json["csrf_token"].as_str().unwrap().to_string();
+        let cookie_val = auth_resp.cookie_value(SESSION_COOKIE_NAME).unwrap();
+        let cookie_hdr = format!("{SESSION_COOKIE_NAME}={cookie_val}");
+
+        // 1. GET/POST /api/text blocked (403) before PC approval
+        let pre_get = send_raw_http(port, "GET", "/api/text", &[("Cookie", &cookie_hdr)], b"").await;
+        assert_eq!(pre_get.status, 403);
+        let pre_post = send_raw_http(
+            port,
+            "POST",
+            "/api/text",
+            &[
+                ("Content-Type", "application/json"),
+                ("Cookie", &cookie_hdr),
+                ("X-FT-CSRF", &csrf),
+            ],
+            br#"{"message_id":"m0","text":"halo"}"#,
+        )
+        .await;
+        assert_eq!(pre_post.status, 403);
+
+        // Approve client on PC
+        let client_id = mgr.status().await.clients[0].client_id.clone();
+        mgr.respond_client(&client_id, true).await.unwrap();
+
+        // 2. POST /api/text stores "from_phone" & fires callback
+        let post_ok = send_raw_http(
+            port,
+            "POST",
+            "/api/text",
+            &[
+                ("Content-Type", "application/json"),
+                ("Cookie", &cookie_hdr),
+                ("X-FT-CSRF", &csrf),
+            ],
+            br#"{"message_id":"m1","text":"Halo PC!"}"#,
+        )
+        .await;
+        assert_eq!(post_ok.status, 200);
+        let post_json: serde_json::Value = serde_json::from_slice(&post_ok.body).unwrap();
+        assert_eq!(post_json["message"]["seq"], 1);
+        assert_eq!(post_json["message"]["id"], "m1");
+        assert_eq!(post_json["message"]["direction"], "from_phone");
+        assert_eq!(post_json["message"]["text"], "Halo PC!");
+
+        {
+            let logged = incoming_log.lock().unwrap();
+            assert_eq!(logged.len(), 1);
+            assert_eq!(logged[0].client_id, client_id);
+            assert_eq!(logged[0].message_id, "m1");
+            assert_eq!(logged[0].text, "Halo PC!");
+        }
+
+        // 3. send_text_to_client delivers "from_pc"
+        mgr.send_text_to_client(
+            &client_id,
+            "pc-1".to_string(),
+            "Halo HP!".to_string(),
+            1_700_000_123,
+        )
+        .await
+        .unwrap();
+
+        // 4. GET /api/text?since_seq=... returns incremental updates
+        let get_all =
+            send_raw_http(port, "GET", "/api/text?since_seq=0", &[("Cookie", &cookie_hdr)], b"")
+                .await;
+        assert_eq!(get_all.status, 200);
+        let get_all_json: serde_json::Value = serde_json::from_slice(&get_all.body).unwrap();
+        assert_eq!(get_all_json["latest_seq"], 2);
+        assert_eq!(get_all_json["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(get_all_json["messages"][0]["direction"], "from_phone");
+        assert_eq!(get_all_json["messages"][1]["direction"], "from_pc");
+        assert_eq!(get_all_json["messages"][1]["id"], "pc-1");
+
+        let get_inc =
+            send_raw_http(port, "GET", "/api/text?since_seq=1", &[("Cookie", &cookie_hdr)], b"")
+                .await;
+        assert_eq!(get_inc.status, 200);
+        let get_inc_json: serde_json::Value = serde_json::from_slice(&get_inc.body).unwrap();
+        assert_eq!(get_inc_json["latest_seq"], 2);
+        assert_eq!(get_inc_json["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(get_inc_json["messages"][0]["seq"], 2);
+        assert_eq!(get_inc_json["messages"][0]["text"], "Halo HP!");
+
+        // 5. 400 rejects blank and >10,000 chars
+        let blank_resp = send_raw_http(
+            port,
+            "POST",
+            "/api/text",
+            &[
+                ("Content-Type", "application/json"),
+                ("Cookie", &cookie_hdr),
+                ("X-FT-CSRF", &csrf),
+            ],
+            br#"{"message_id":"m-blank","text":"   \n\t  "}"#,
+        )
+        .await;
+        assert_eq!(blank_resp.status, 400);
+
+        let too_long_body = serde_json::to_vec(&serde_json::json!({
+            "message_id": "m-long",
+            "text": "a".repeat(10_001)
+        }))
+        .unwrap();
+        let long_resp = send_raw_http(
+            port,
+            "POST",
+            "/api/text",
+            &[
+                ("Content-Type", "application/json"),
+                ("Cookie", &cookie_hdr),
+                ("X-FT-CSRF", &csrf),
+            ],
+            &too_long_body,
+        )
+        .await;
+        assert_eq!(long_resp.status, 400);
+
+        // 6. 429 rate-limits burst >10 in 5s (note: 3 valid POSTs already sent? Wait: 1 valid + 2 invalid 400s = 3 recorded)
+        // Send until we hit 429 (max 10 in 5s total, so within 10 more POSTs we must see 429).
+        let mut hit_429 = false;
+        for i in 0..10 {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "message_id": format!("burst-{i}"),
+                "text": format!("burst {i}")
+            }))
+            .unwrap();
+            let resp = send_raw_http(
+                port,
+                "POST",
+                "/api/text",
+                &[
+                    ("Content-Type", "application/json"),
+                    ("Cookie", &cookie_hdr),
+                    ("X-FT-CSRF", &csrf),
+                ],
+                &body,
+            )
+            .await;
+            if resp.status == 429 {
+                hit_429 = true;
+                break;
+            }
+            assert_eq!(resp.status, 200);
+        }
+        assert!(hit_429, "expected 429 rate limit after burst >10 in 5s");
+
+        // 7. revoke_client wipes messages and causes subsequent GET/POST /api/text to return 403
+        mgr.revoke_client(&client_id).await.unwrap();
+        let after_revoke_get =
+            send_raw_http(port, "GET", "/api/text", &[("Cookie", &cookie_hdr)], b"").await;
+        assert_eq!(after_revoke_get.status, 403);
+        let after_revoke_post = send_raw_http(
+            port,
+            "POST",
+            "/api/text",
+            &[
+                ("Content-Type", "application/json"),
+                ("Cookie", &cookie_hdr),
+                ("X-FT-CSRF", &csrf),
+            ],
+            br#"{"message_id":"m-after","text":"after revoke"}"#,
+        )
+        .await;
+        assert_eq!(after_revoke_post.status, 403);
+
+        // send_text_to_client also fails after revoke
+        assert!(mgr
+            .send_text_to_client(&client_id, "pc-2".to_string(), "blocked".to_string(), 1)
+            .await
+            .is_err());
 
         mgr.shutdown().await;
     }

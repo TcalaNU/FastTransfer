@@ -21,9 +21,10 @@ use crate::crypto::{
     constant_time_eq, extract_ed25519_pubkey_from_cert, hex_to_bytes, random_token_hex,
 };
 use crate::protocol::{
-    clamp_chunk_size, read_frame_bounded, sanitize_display_name, sanitize_relative_path,
-    ChunkBufferPool, FileManifestEntry, Frame, OfferPayload, ProtocolError, BLOCK_SIZE,
-    MAX_CHUNK_SIZE, MAX_CONTROL_FRAME_PAYLOAD, PROTOCOL_VERSION, STAGING_DIR_NAME,
+    clamp_chunk_size, is_bidi_or_control_char, read_frame_bounded, sanitize_display_name,
+    sanitize_relative_path, sanitize_text_message, ChunkBufferPool, FileManifestEntry, Frame,
+    OfferPayload, ProtocolError, TextAckPayload, TextMessagePayload, BLOCK_SIZE, MAX_CHUNK_SIZE,
+    MAX_CONTROL_FRAME_PAYLOAD, PROTOCOL_VERSION, STAGING_DIR_NAME,
 };
 
 use super::fs_ops::{
@@ -32,7 +33,7 @@ use super::fs_ops::{
     to_long_path, verify_no_symlink_under, BlockDigestAccumulator,
 };
 use super::{
-    now_unix_secs, spawn_frame_reader_pooled, write_frame_timeout, ControlState,
+    now_unix_secs, spawn_frame_reader_pooled, write_frame_timeout, ControlState, IncomingTextEvent,
     IncomingTransferRequestEvent, PendingOfferSlot, ProgressTracker, ReceiveSessionMeta,
     RecentlyCompletedSession, TlsWriteHalf, TransferCompletedEvent, TransferDirection,
     TransferErrorEvent, TransferEventSink, TransferManager, TransferStatus, HANDSHAKE_TIMEOUT,
@@ -448,8 +449,107 @@ pub(super) async fn handle_incoming_connection(
             )
             .await;
         }
+        Frame::TextMessage(msg) => {
+            handle_text_connection(manager, tls_stream, peer_addr, peer_pubkey, msg, sink).await;
+        }
         _ => {}
     }
+}
+
+async fn send_text_ack_and_shutdown(
+    stream: &mut TlsStream<TcpStream>,
+    message_id: String,
+    accepted: bool,
+    reason: Option<String>,
+) {
+    let _ = write_frame_timeout(
+        stream,
+        &Frame::TextAck(TextAckPayload {
+            message_id,
+            accepted,
+            reason,
+        }),
+    )
+    .await;
+    let _ = stream.flush().await;
+    let _ = stream.shutdown().await;
+}
+
+async fn handle_text_connection(
+    manager: Arc<TransferManager>,
+    mut tls_stream: TlsStream<TcpStream>,
+    peer_addr: SocketAddr,
+    peer_pubkey: [u8; 32],
+    msg: TextMessagePayload,
+    sink: Arc<dyn TransferEventSink>,
+) {
+    let Ok(_text_permit) = Arc::clone(&manager.text_semaphore).try_acquire_owned() else {
+        send_text_ack_and_shutdown(
+            &mut tls_stream,
+            msg.message_id,
+            false,
+            Some("rate_limited".to_string()),
+        )
+        .await;
+        return;
+    };
+
+    let peer_id = crate::crypto::device_id_from_pubkey(&peer_pubkey);
+
+    if sink.is_text_peer_blocked(&peer_id) {
+        send_text_ack_and_shutdown(
+            &mut tls_stream,
+            msg.message_id,
+            false,
+            Some("blocked".to_string()),
+        )
+        .await;
+        return;
+    }
+
+    if !sink.check_and_record_text_rate(&peer_id) {
+        send_text_ack_and_shutdown(
+            &mut tls_stream,
+            msg.message_id,
+            false,
+            Some("rate_limited".to_string()),
+        )
+        .await;
+        return;
+    }
+
+    let cleaned = match sanitize_text_message(&msg.text) {
+        Ok(text) => text,
+        Err(e) => {
+            send_text_ack_and_shutdown(&mut tls_stream, msg.message_id, false, Some(e)).await;
+            return;
+        }
+    };
+
+    if msg.message_id.trim().is_empty()
+        || msg.message_id.len() > 128
+        || msg.message_id.chars().any(is_bidi_or_control_char)
+    {
+        send_text_ack_and_shutdown(
+            &mut tls_stream,
+            msg.message_id,
+            false,
+            Some("ID pesan tidak valid".to_string()),
+        )
+        .await;
+        return;
+    }
+
+    sink.on_text_received(IncomingTextEvent {
+        message_id: msg.message_id.clone(),
+        sender_id: peer_id,
+        sender_name: sanitize_display_name(&msg.sender_name, "Perangkat", 64),
+        sender_ip: peer_addr.ip().to_string(),
+        text: cleaned,
+        sent_at_unix: msg.sent_at_unix,
+    });
+
+    send_text_ack_and_shutdown(&mut tls_stream, msg.message_id, true, None).await;
 }
 
 async fn handle_offer_connection(

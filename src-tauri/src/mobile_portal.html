@@ -254,8 +254,8 @@
 
       .tabs {
         display: grid;
-        grid-template-columns: 1fr 1fr;
-        gap: 8px;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 6px;
         padding: 6px;
         background: var(--bg-surface);
         border: 1px solid var(--border-subtle);
@@ -264,17 +264,46 @@
       }
 
       .tab-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        min-width: 0;
         min-height: 44px;
-        padding: 10px 12px;
+        padding: 10px 8px;
         border-radius: 10px;
         border: 0;
         background: transparent;
         color: var(--text-secondary);
         font-family: inherit;
-        font-size: 16px;
+        font-size: 14px;
         font-weight: 600;
+        line-height: 1.2;
+        text-align: center;
         cursor: pointer;
         transition: background-color 0.15s ease, color 0.15s ease;
+      }
+
+      @media (max-width: 380px) {
+        .tab-btn {
+          font-size: 13px;
+          padding: 8px 6px;
+          gap: 4px;
+        }
+      }
+
+      .tab-badge {
+        width: 8px;
+        height: 8px;
+        border-radius: 9999px;
+        background: var(--success);
+        box-shadow: 0 0 0 2px rgba(16, 185, 129, 0.28);
+        flex-shrink: 0;
+      }
+
+      .tab-btn.active .tab-badge {
+        background: #ffffff;
+        box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.28);
       }
 
       .tab-btn.active {
@@ -525,6 +554,154 @@
         flex-wrap: wrap;
         margin-bottom: 10px;
       }
+
+      .text-panel {
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+
+      .text-header-strip {
+        font-size: 13px;
+        color: var(--text-secondary);
+        padding-bottom: 10px;
+        border-bottom: 1px solid var(--border-subtle);
+      }
+
+      .text-messages-list {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        min-height: 180px;
+        max-height: 48vh;
+        overflow-y: auto;
+        padding: 2px 2px 4px 2px;
+        overscroll-behavior: contain;
+      }
+
+      .text-msg {
+        max-width: 88%;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        padding: 10px 12px;
+        border-radius: 14px;
+        border: 1px solid var(--border-subtle);
+      }
+
+      .text-msg.from-pc {
+        align-self: flex-start;
+        background: rgba(2, 6, 23, 0.72);
+        border-bottom-left-radius: 4px;
+      }
+
+      .text-msg.from-phone {
+        align-self: flex-end;
+        background: rgba(79, 70, 229, 0.22);
+        border-color: rgba(99, 102, 241, 0.35);
+        border-bottom-right-radius: 4px;
+      }
+
+      .text-msg-body {
+        font-size: 15px;
+        line-height: 1.45;
+        color: var(--text-primary);
+        white-space: pre-wrap;
+        word-break: break-word;
+        overflow-wrap: anywhere;
+      }
+
+      .text-msg-footer {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+      }
+
+      .text-msg-time {
+        font-size: 12px;
+        color: var(--text-muted);
+      }
+
+      .text-msg.from-phone .text-msg-time {
+        color: var(--text-secondary);
+      }
+
+      .btn-copy-msg {
+        min-height: 30px;
+        padding: 4px 10px;
+        border-radius: 8px;
+        border: 1px solid var(--border-strong);
+        background: var(--bg-surface-2);
+        color: var(--text-primary);
+        font-family: inherit;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+        transition: background-color 0.15s ease, border-color 0.15s ease,
+          color 0.15s ease;
+      }
+
+      .btn-copy-msg:hover,
+      .btn-copy-msg:active {
+        background: #273549;
+      }
+
+      .btn-copy-msg.copied {
+        background: var(--success-soft);
+        border-color: rgba(16, 185, 129, 0.4);
+        color: var(--success-text);
+      }
+
+      .btn-copy-msg:focus-visible,
+      .text-input:focus-visible {
+        outline: 2px solid #818cf8;
+        outline-offset: 2px;
+      }
+
+      .text-composer {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        padding-top: 10px;
+        border-top: 1px solid var(--border-subtle);
+      }
+
+      .text-input {
+        width: 100%;
+        min-height: 76px;
+        max-height: 180px;
+        resize: vertical;
+        padding: 10px 12px;
+        border-radius: 12px;
+        border: 1px solid var(--border-strong);
+        background: rgba(2, 6, 23, 0.65);
+        color: var(--text-primary);
+        font-family: inherit;
+        font-size: 16px;
+        line-height: 1.45;
+      }
+
+      .text-input::placeholder {
+        color: var(--text-muted);
+      }
+
+      .text-composer-bar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+      }
+
+      .text-char-count {
+        font-size: 13px;
+        color: var(--text-secondary);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .text-char-count.limit {
+        color: var(--warning-text);
+      }
     </style>
   </head>
   <body>
@@ -600,6 +777,17 @@
           >
             Kirim ke PC
           </button>
+          <button
+            id="tab-text"
+            type="button"
+            class="tab-btn"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-text"
+          >
+            <span>Teks</span>
+            <span id="text-badge" class="tab-badge hidden" aria-hidden="true"></span>
+          </button>
         </nav>
 
         <!-- Tab 1: Download from PC -->
@@ -647,6 +835,34 @@
           </div>
           <div id="upload-list" class="item-list"></div>
         </section>
+
+        <!-- Tab 3: Text Sync -->
+        <section id="panel-text" class="card text-panel hidden" role="tabpanel" aria-labelledby="tab-text">
+          <div class="text-header-strip">
+            Teks cepat dengan PC (hanya selama sesi aktif)
+          </div>
+          <div id="text-empty" class="empty-box">
+            Belum ada teks. Kirim link, catatan, atau kode dari sini atau dari PC.
+          </div>
+          <div id="text-messages-list" class="text-messages-list hidden" aria-live="polite"></div>
+          <div id="text-error" class="notice notice-error hidden"></div>
+          <div class="text-composer">
+            <label for="text-input" class="sr-only">Ketik teks untuk dikirim ke PC</label>
+            <textarea
+              id="text-input"
+              class="text-input"
+              rows="2"
+              maxlength="10000"
+              placeholder="Tulis link, catatan, atau kode untuk dikirim ke PC..."
+            ></textarea>
+            <div class="text-composer-bar">
+              <span id="text-char-count" class="text-char-count">0 / 10.000</span>
+              <button id="btn-send-text" type="button" class="btn btn-primary">
+                Kirim
+              </button>
+            </div>
+          </div>
+        </section>
       </section>
     </main>
 
@@ -666,7 +882,13 @@
           queue: [],
           activeXhr: null,
           isUploading: false,
-          batchPollTimers: {}
+          batchPollTimers: {},
+          lastTextSeq: 0,
+          textPollTimer: null,
+          textPollInFlight: false,
+          textMessages: [],
+          textSeenKeys: {},
+          textSending: false
         };
 
         var queueDomMap = {};
@@ -681,8 +903,18 @@
 
         var elTabDownload = document.getElementById("tab-download");
         var elTabUpload = document.getElementById("tab-upload");
+        var elTabText = document.getElementById("tab-text");
+        var elTextBadge = document.getElementById("text-badge");
         var elPanelDownload = document.getElementById("panel-download");
         var elPanelUpload = document.getElementById("panel-upload");
+        var elPanelText = document.getElementById("panel-text");
+
+        var elTextEmpty = document.getElementById("text-empty");
+        var elTextMessagesList = document.getElementById("text-messages-list");
+        var elTextError = document.getElementById("text-error");
+        var elTextInput = document.getElementById("text-input");
+        var elTextCharCount = document.getElementById("text-char-count");
+        var elBtnSendText = document.getElementById("btn-send-text");
 
         var elManifestSummary = document.getElementById("manifest-summary");
         var elBtnRefresh = document.getElementById("btn-refresh-manifest");
@@ -717,6 +949,70 @@
             "-" +
             Math.random().toString(36).slice(2, 10)
           );
+        }
+
+        function makeClientUuid() {
+          if (window.crypto && typeof window.crypto.randomUUID === "function") {
+            return window.crypto.randomUUID();
+          }
+          var bytes = new Uint8Array(16);
+          if (window.crypto && typeof window.crypto.getRandomValues === "function") {
+            window.crypto.getRandomValues(bytes);
+          } else {
+            for (var i = 0; i < 16; i++) {
+              bytes[i] = Math.floor(Math.random() * 256);
+            }
+          }
+          bytes[6] = (bytes[6] & 0x0f) | 0x40;
+          bytes[8] = (bytes[8] & 0x3f) | 0x80;
+          var hex = [];
+          for (var j = 0; j < bytes.length; j++) {
+            hex.push(bytes[j].toString(16).padStart(2, "0"));
+          }
+          return (
+            hex.slice(0, 4).join("") +
+            "-" +
+            hex.slice(4, 6).join("") +
+            "-" +
+            hex.slice(6, 8).join("") +
+            "-" +
+            hex.slice(8, 10).join("") +
+            "-" +
+            hex.slice(10, 16).join("")
+          );
+        }
+
+        function formatCountId(num) {
+          return String(num).replace(/\B(?=(\d{3})+(?!\d))/g, ".");
+        }
+
+        function formatTimeHHMM(msg) {
+          var raw =
+            msg &&
+            (msg.created_at_ms ||
+              msg.timestamp_ms ||
+              msg.sent_at_ms ||
+              msg.created_at_unix_ms ||
+              msg.created_at ||
+              msg.timestamp ||
+              msg.sent_at ||
+              msg.ts);
+          var dt = null;
+          if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+            var ms = raw < 1e12 ? raw * 1000 : raw;
+            dt = new Date(ms);
+          } else if (typeof raw === "string" && raw.trim()) {
+            var parsed = Date.parse(raw.trim());
+            if (!Number.isNaN(parsed)) {
+              dt = new Date(parsed);
+            }
+          }
+          if (!dt || Number.isNaN(dt.getTime())) {
+            dt = new Date();
+          }
+          var hh = String(dt.getHours()).padStart(2, "0");
+          var mm = String(dt.getMinutes()).padStart(2, "0");
+          return hh + ":" + mm;
         }
 
         function formatBytes(bytes) {
@@ -794,12 +1090,32 @@
           state.batchPollTimers = {};
         }
 
-        function handleAuthPayload(data, httpStatus) {
+        function stopTextPolling() {
+          if (state.textPollTimer !== null) {
+            clearTimeout(state.textPollTimer);
+            state.textPollTimer = null;
+          }
+        }
+
+        function getTextPollIntervalMs() {
+          return document.hidden ? 5000 : 1500;
+        }
+
+        function scheduleTextPoll() {
+          stopTextPolling();
+          if (state.authStatus !== "approved") return;
+          state.textPollTimer = setTimeout(function () {
+            pollTextMessages();
+          }, getTextPollIntervalMs());
+        }
+
+        function handleAuthPayload(data, httpStatus, rejectedReason) {
           if (httpStatus === 401 || httpStatus === 403) {
             state.authStatus = "unauthorized";
             stopStatusPolling();
+            stopTextPolling();
             stopAllBatchPolling();
-            setView("rejected");
+            setView("rejected", rejectedReason);
             return;
           }
 
@@ -825,14 +1141,17 @@
             setView("approved");
             if (!wasApproved) {
               loadManifest();
+              pollTextMessages();
             }
           } else if (status === "rejected" || status === "unauthorized") {
             state.authStatus = status;
             stopStatusPolling();
+            stopTextPolling();
             stopAllBatchPolling();
-            setView("rejected");
+            setView("rejected", rejectedReason);
           } else {
             state.authStatus = "pending";
+            stopTextPolling();
             setView("pending");
             scheduleStatusPoll();
           }
@@ -948,14 +1267,314 @@
         function switchTab(tabName) {
           state.activeTab = tabName;
           var isDownload = tabName === "download";
+          var isUpload = tabName === "upload";
+          var isText = tabName === "text";
 
           elTabDownload.classList.toggle("active", isDownload);
-          elTabUpload.classList.toggle("active", !isDownload);
+          elTabUpload.classList.toggle("active", isUpload);
+          elTabText.classList.toggle("active", isText);
           elTabDownload.setAttribute("aria-selected", isDownload ? "true" : "false");
-          elTabUpload.setAttribute("aria-selected", !isDownload ? "true" : "false");
+          elTabUpload.setAttribute("aria-selected", isUpload ? "true" : "false");
+          elTabText.setAttribute("aria-selected", isText ? "true" : "false");
 
           elPanelDownload.classList.toggle("hidden", !isDownload);
-          elPanelUpload.classList.toggle("hidden", isDownload);
+          elPanelUpload.classList.toggle("hidden", !isUpload);
+          elPanelText.classList.toggle("hidden", !isText);
+
+          if (isText) {
+            elTextBadge.classList.add("hidden");
+            elTextMessagesList.scrollTop = elTextMessagesList.scrollHeight;
+          }
+        }
+
+        function fallbackCopyText(text) {
+          var ta = document.createElement("textarea");
+          ta.value = text;
+          ta.setAttribute("readonly", "");
+          ta.style.position = "fixed";
+          ta.style.top = "-9999px";
+          ta.style.left = "-9999px";
+          ta.style.fontSize = "16px";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          try {
+            ta.focus();
+            ta.select();
+            if (typeof ta.setSelectionRange === "function") {
+              ta.setSelectionRange(0, ta.value.length);
+            }
+            return document.execCommand("copy");
+          } catch (_) {
+            return false;
+          } finally {
+            if (ta.parentNode) {
+              ta.parentNode.removeChild(ta);
+            }
+          }
+        }
+
+        async function copyTextToClipboard(text) {
+          if (
+            navigator.clipboard &&
+            typeof navigator.clipboard.writeText === "function"
+          ) {
+            try {
+              await navigator.clipboard.writeText(text);
+              return true;
+            } catch (_) {
+              return fallbackCopyText(text);
+            }
+          }
+          return fallbackCopyText(text);
+        }
+
+        function appendTextMessage(msg) {
+          if (!msg || typeof msg !== "object") return false;
+
+          var msgId =
+            typeof msg.message_id === "string" && msg.message_id.trim()
+              ? msg.message_id.trim()
+              : typeof msg.id === "string" && msg.id.trim()
+              ? msg.id.trim()
+              : "";
+          var hasSeq = typeof msg.seq === "number" && Number.isFinite(msg.seq);
+          var idKey = msgId ? "id:" + msgId : "";
+          var seqKey = hasSeq ? "seq:" + String(msg.seq) : "";
+
+          if (
+            (idKey && state.textSeenKeys[idKey]) ||
+            (seqKey && state.textSeenKeys[seqKey])
+          ) {
+            if (hasSeq && msg.seq > state.lastTextSeq) {
+              state.lastTextSeq = msg.seq;
+            }
+            return false;
+          }
+
+          if (idKey) state.textSeenKeys[idKey] = true;
+          if (seqKey) state.textSeenKeys[seqKey] = true;
+          if (hasSeq && msg.seq > state.lastTextSeq) {
+            state.lastTextSeq = msg.seq;
+          }
+
+          var rawText = typeof msg.text === "string" ? msg.text : String(msg.text || "");
+          var dir = String(msg.direction || msg.sender || "from_pc").toLowerCase();
+          var isPhone = dir === "from_phone" || dir === "phone";
+
+          state.textMessages.push(msg);
+
+          var bubble = document.createElement("article");
+          bubble.className = "text-msg " + (isPhone ? "from-phone" : "from-pc");
+
+          var bodyEl = document.createElement("div");
+          bodyEl.className = "text-msg-body";
+          bodyEl.textContent = rawText;
+
+          var footerEl = document.createElement("div");
+          footerEl.className = "text-msg-footer";
+
+          var timeEl = document.createElement("span");
+          timeEl.className = "text-msg-time";
+          timeEl.textContent = formatTimeHHMM(msg);
+
+          var copyBtn = document.createElement("button");
+          copyBtn.type = "button";
+          copyBtn.className = "btn-copy-msg";
+          copyBtn.textContent = "Salin";
+
+          var copyFeedbackTimer = null;
+          copyBtn.addEventListener("click", async function () {
+            var copied = await copyTextToClipboard(rawText);
+            if (!copied) return;
+            if (copyFeedbackTimer !== null) {
+              clearTimeout(copyFeedbackTimer);
+            }
+            copyBtn.textContent = "Tersalin ✓";
+            copyBtn.classList.add("copied");
+            copyFeedbackTimer = setTimeout(function () {
+              copyBtn.textContent = "Salin";
+              copyBtn.classList.remove("copied");
+              copyFeedbackTimer = null;
+            }, 1500);
+          });
+
+          footerEl.appendChild(timeEl);
+          footerEl.appendChild(copyBtn);
+          bubble.appendChild(bodyEl);
+          bubble.appendChild(footerEl);
+
+          elTextEmpty.classList.add("hidden");
+          elTextMessagesList.classList.remove("hidden");
+          elTextMessagesList.appendChild(bubble);
+          elTextMessagesList.scrollTop = elTextMessagesList.scrollHeight;
+
+          if (!isPhone && state.activeTab !== "text") {
+            elTextBadge.classList.remove("hidden");
+          }
+          return true;
+        }
+
+        async function pollTextMessages() {
+          if (state.textPollInFlight || state.authStatus !== "approved") return;
+          state.textPollInFlight = true;
+          try {
+            var res = await fetch(
+              "/api/text?since_seq=" + encodeURIComponent(String(state.lastTextSeq)),
+              {
+                method: "GET",
+                credentials: "same-origin",
+                headers: { "X-Requested-With": "FastTransfer" }
+              }
+            );
+
+            if (res.status === 401 || res.status === 403) {
+              handleAuthPayload(
+                null,
+                res.status,
+                "Sesi terputus atau izin dicabut oleh PC."
+              );
+              return;
+            }
+
+            if (res.ok) {
+              var data = null;
+              try {
+                data = await res.json();
+              } catch (_) {
+                data = null;
+              }
+              var list =
+                data && Array.isArray(data.messages)
+                  ? data.messages
+                  : Array.isArray(data)
+                  ? data
+                  : [];
+              for (var i = 0; i < list.length; i++) {
+                appendTextMessage(list[i]);
+              }
+              if (
+                data &&
+                typeof data.last_seq === "number" &&
+                Number.isFinite(data.last_seq) &&
+                data.last_seq > state.lastTextSeq
+              ) {
+                state.lastTextSeq = data.last_seq;
+              }
+            }
+          } catch (_) {
+            // Transient network error; retry on next poll interval
+          } finally {
+            state.textPollInFlight = false;
+            if (state.authStatus === "approved") {
+              scheduleTextPoll();
+            }
+          }
+        }
+
+        function updateTextCharCount() {
+          var len = (elTextInput.value || "").length;
+          elTextCharCount.textContent = formatCountId(len) + " / 10.000";
+          elTextCharCount.classList.toggle("limit", len >= 10000);
+        }
+
+        async function sendTextMessage() {
+          if (state.textSending || state.authStatus !== "approved") return;
+
+          var rawText = elTextInput.value || "";
+          elTextError.classList.add("hidden");
+          elTextError.textContent = "";
+
+          if (!rawText.trim() || rawText.length > 10000) {
+            elTextError.textContent =
+              "Pesan kosong atau melebihi 10.000 karakter";
+            elTextError.classList.remove("hidden");
+            elTextInput.focus();
+            return;
+          }
+
+          state.textSending = true;
+          elBtnSendText.disabled = true;
+          elBtnSendText.textContent = "Mengirim...";
+
+          try {
+            var res = await fetch("/api/text", {
+              method: "POST",
+              credentials: "same-origin",
+              headers: {
+                "Content-Type": "application/json",
+                "X-FT-CSRF": state.csrfToken,
+                "X-Requested-With": "FastTransfer"
+              },
+              body: JSON.stringify({
+                message_id: makeClientUuid(),
+                text: rawText
+              })
+            });
+
+            if (res.status === 401 || res.status === 403) {
+              handleAuthPayload(
+                null,
+                res.status,
+                "Sesi terputus atau izin dicabut oleh PC."
+              );
+              return;
+            }
+
+            if (res.status === 429) {
+              elTextError.textContent = "Terlalu banyak pesan, tunggu sebentar";
+              elTextError.classList.remove("hidden");
+              return;
+            }
+
+            if (res.status === 400) {
+              elTextError.textContent =
+                "Pesan kosong atau melebihi 10.000 karakter";
+              elTextError.classList.remove("hidden");
+              return;
+            }
+
+            if (!res.ok) {
+              elTextError.textContent = "Gagal mengirim teks ke PC";
+              elTextError.classList.remove("hidden");
+              return;
+            }
+
+            var data = null;
+            try {
+              data = await res.json();
+            } catch (_) {
+              data = null;
+            }
+
+            var msg =
+              data && data.message && typeof data.message === "object"
+                ? data.message
+                : data && typeof data === "object" && typeof data.text === "string"
+                ? data
+                : {
+                    message_id: makeClientUuid(),
+                    direction: "from_phone",
+                    text: rawText
+                  };
+
+            if (!msg.direction) {
+              msg.direction = "from_phone";
+            }
+            if (typeof msg.text !== "string") {
+              msg.text = rawText;
+            }
+
+            appendTextMessage(msg);
+            elTextInput.value = "";
+            updateTextCharCount();
+          } catch (_) {
+            elTextError.textContent = "Gagal mengirim teks ke PC";
+            elTextError.classList.remove("hidden");
+          } finally {
+            state.textSending = false;
+            elBtnSendText.disabled = false;
+            elBtnSendText.textContent = "Kirim";
+          }
         }
 
         async function loadManifest() {
@@ -1651,6 +2270,37 @@
 
         elTabUpload.addEventListener("click", function () {
           switchTab("upload");
+        });
+
+        elTabText.addEventListener("click", function () {
+          switchTab("text");
+        });
+
+        elTextInput.addEventListener("input", function () {
+          updateTextCharCount();
+        });
+
+        elTextInput.addEventListener("keydown", function (e) {
+          if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+            e.preventDefault();
+            sendTextMessage();
+          }
+        });
+
+        elBtnSendText.addEventListener("click", function () {
+          sendTextMessage();
+        });
+
+        document.addEventListener("visibilitychange", function () {
+          if (state.authStatus !== "approved") return;
+          if (!document.hidden) {
+            stopTextPolling();
+            if (!state.textPollInFlight) {
+              pollTextMessages();
+            }
+          } else if (!state.textPollInFlight) {
+            scheduleTextPoll();
+          }
         });
 
         elBtnRefresh.addEventListener("click", function () {

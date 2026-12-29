@@ -1,6 +1,6 @@
 [package]
 name = "fast-transfer"
-version = "0.2.4"
+version = "0.2.5"
 description = "Zero-config high-speed LAN & Wi-Fi file transfer desktop app"
 authors = ["TcalaNU <https://github.com/TcalaNU>"]
 license = "MIT"

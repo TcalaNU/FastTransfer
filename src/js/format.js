@@ -48,6 +48,15 @@ export function formatEta(secs, speedMbps) {
   return `${pad(minutes)}:${pad(seconds)}`;
 }
 
+export function formatClockTime(unixSecs) {
+  const num = Number(unixSecs);
+  if (!Number.isFinite(num) || num <= 0) return "--:--";
+  const d = new Date(num * 1000);
+  if (Number.isNaN(d.getTime())) return "--:--";
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 export function getBaseName(filePath) {
   const raw = String(filePath ?? "").trim();
   if (!raw) return "";

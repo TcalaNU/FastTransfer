@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncWrite, ReadHalf, WriteHalf};
+use tokio::io::{AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify, RwLock, Semaphore};
 use tokio_rustls::TlsStream;
@@ -26,7 +26,8 @@ use uuid::Uuid;
 use crate::crypto::{bytes_to_hex, device_id_from_pubkey, DeviceIdentity};
 use crate::discovery::PeerEntry;
 use crate::protocol::{
-    read_frame_bounded_pooled, write_frame, FileManifestEntry, Frame, ProtocolError, BLOCK_SIZE,
+    read_frame_bounded_pooled, sanitize_display_name, sanitize_text_message, write_frame,
+    FileManifestEntry, Frame, ProtocolError, TextMessagePayload, BLOCK_SIZE, CHUNK_SIZE,
 };
 pub(super) use crate::protocol::ChunkBufferPool;
 use crate::session_store::{SessionStore, StoredSession, DEFAULT_SESSION_TTL_SECS};
@@ -55,6 +56,7 @@ const MAX_INGRESS_CONNECTIONS: usize = 32;
 const MAX_INGRESS_PER_IP: usize = 8;
 const MAX_CONCURRENT_OFFERS: usize = 16;
 const MAX_CONCURRENT_RESUMES: usize = 16;
+const MAX_CONCURRENT_TEXT: usize = 16;
 const MAX_PENDING_OFFERS: usize = 16;
 const MAX_PENDING_PER_IP: usize = 4;
 const MAX_RECEIVE_SESSIONS: usize = 64;
@@ -150,6 +152,16 @@ pub struct TransferErrorEvent {
     pub is_rejection: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IncomingTextEvent {
+    pub message_id: String,
+    pub sender_id: String,
+    pub sender_name: String,
+    pub sender_ip: String,
+    pub text: String,
+    pub sent_at_unix: u64,
+}
+
 pub trait TransferEventSink: Send + Sync + 'static {
     fn on_incoming_request(&self, event: IncomingTransferRequestEvent);
     fn on_incoming_closed(&self, _session_id: &str) {}
@@ -157,6 +169,13 @@ pub trait TransferEventSink: Send + Sync + 'static {
     fn on_progress(&self, event: TransferProgressEvent);
     fn on_completed(&self, event: TransferCompletedEvent);
     fn on_error(&self, event: TransferErrorEvent);
+    fn on_text_received(&self, _event: IncomingTextEvent) {}
+    fn is_text_peer_blocked(&self, _peer_id: &str) -> bool {
+        false
+    }
+    fn check_and_record_text_rate(&self, _peer_id: &str) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -515,6 +534,7 @@ pub struct TransferManager {
     ingress_semaphore: Arc<Semaphore>,
     offer_semaphore: Arc<Semaphore>,
     resume_semaphore: Arc<Semaphore>,
+    pub(super) text_semaphore: Arc<Semaphore>,
 }
 
 impl TransferManager {
@@ -543,6 +563,7 @@ impl TransferManager {
             ingress_semaphore: Arc::new(Semaphore::new(MAX_INGRESS_CONNECTIONS)),
             offer_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_OFFERS)),
             resume_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_RESUMES)),
+            text_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_TEXT)),
         })
     }
 
@@ -1218,5 +1239,102 @@ impl TransferManager {
             .await
             .remove(&(session_id.to_string(), TransferDirection::Receive));
         self.session_store.delete_async(session_id).await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_text_message(
+        &self,
+        peer_pubkey: [u8; 32],
+        peer_ip: IpAddr,
+        peer_port: u16,
+        sender_name: String,
+        message_id: String,
+        text: String,
+        sent_at_unix: u64,
+    ) -> Result<(), String> {
+        let cleaned = sanitize_text_message(&text)?;
+        if message_id.trim().is_empty() || message_id.len() > 128 {
+            return Err("ID pesan tidak valid".to_string());
+        }
+        if peer_port == 0 {
+            return Err("Port perangkat tujuan tidak valid".to_string());
+        }
+        let safe_sender = sanitize_display_name(&sender_name, "Perangkat", 64);
+
+        let target_addr = SocketAddr::new(peer_ip, peer_port);
+        let mut tls_stream = tokio::time::timeout(
+            CONNECT_TIMEOUT + HANDSHAKE_TIMEOUT,
+            fs_ops::connect_tuned_tls(target_addr, &self.identity, peer_pubkey),
+        )
+        .await
+        .map_err(|_| "Koneksi ke perangkat tujuan habis waktu (timeout)".to_string())??;
+
+        let frame = Frame::TextMessage(TextMessagePayload {
+            message_id: message_id.clone(),
+            sender_name: safe_sender,
+            text: cleaned,
+            sent_at_unix,
+        });
+        if let Err(e) = write_frame_timeout(&mut tls_stream, &frame).await {
+            let _ = tls_stream.shutdown().await;
+            return Err(format!("Gagal mengirim pesan teks: {e}"));
+        }
+
+        let ack_res = tokio::time::timeout(
+            Duration::from_secs(10),
+            read_frame_bounded_pooled(&mut tls_stream, CHUNK_SIZE, false, None),
+        )
+        .await;
+        let _ = tls_stream.shutdown().await;
+
+        const UNSUPPORTED_TEXT_ERR: &str =
+            "Perangkat tujuan belum mendukung Kirim Teks (versi aplikasi lebih lama)";
+
+        let ack_frame = match ack_res {
+            Ok(Ok(f)) => f,
+            Ok(Err(ProtocolError::UnknownFrameType(_))) => {
+                return Err(UNSUPPORTED_TEXT_ERR.to_string());
+            }
+            Ok(Err(ProtocolError::Io(ref io_err)))
+                if matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::BrokenPipe
+                ) =>
+            {
+                return Err(UNSUPPORTED_TEXT_ERR.to_string());
+            }
+            Ok(Err(e)) => {
+                return Err(format!("Gagal membaca konfirmasi pesan: {e}"));
+            }
+            Err(_) => {
+                return Err("Perangkat tujuan tidak merespons (timeout)".to_string());
+            }
+        };
+
+        match ack_frame {
+            Frame::TextAck(ack) => {
+                if ack.message_id != message_id {
+                    return Err("ID konfirmasi pesan tidak cocok".to_string());
+                }
+                if !ack.accepted {
+                    let msg = match ack.reason.as_deref() {
+                        Some("blocked") => "Pengirim diblokir oleh perangkat tujuan".to_string(),
+                        Some("rate_limited") => {
+                            "Terlalu banyak pesan, tunggu sebentar".to_string()
+                        }
+                        Some(other) if !other.trim().is_empty() => {
+                            format!("Pesan ditolak: {other}")
+                        }
+                        _ => "Pesan ditolak oleh perangkat tujuan".to_string(),
+                    };
+                    return Err(msg);
+                }
+                Ok(())
+            }
+            _ => Err(UNSUPPORTED_TEXT_ERR.to_string()),
+        }
     }
 }

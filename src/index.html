@@ -33,10 +33,10 @@
         <button
           id="tab-send"
           type="button"
-          class="flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium transition-all duration-150 text-slate-400 hover:text-slate-200"
+          class="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-all duration-150 text-slate-400 hover:text-slate-200"
           aria-pressed="false"
         >
-          <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M22 2L11 13" />
             <path d="M22 2l-7 20-4-9-9-4 20-7z" />
           </svg>
@@ -45,10 +45,10 @@
         <button
           id="tab-receive"
           type="button"
-          class="relative flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium transition-all duration-150 text-slate-400 hover:text-slate-200"
+          class="relative flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-all duration-150 text-slate-400 hover:text-slate-200"
           aria-pressed="false"
         >
-          <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
             <polyline points="7 10 12 15 17 10" />
             <line x1="12" y1="15" x2="12" y2="3" />
@@ -68,10 +68,10 @@
         <button
           id="tab-mobile"
           type="button"
-          class="relative flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium transition-all duration-150 text-slate-400 hover:text-slate-200"
+          class="relative flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-all duration-150 text-slate-400 hover:text-slate-200"
           aria-pressed="false"
         >
-          <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <svg class="w-3.5 h-3.5 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="5" y="2" width="14" height="20" rx="2" ry="2" />
             <line x1="12" y1="18" x2="12.01" y2="18" />
           </svg>
@@ -89,20 +89,40 @@
         </button>
       </nav>
 
-      <!-- Right: Compact Local Device Pill -->
-      <div
-        id="local-device-pill"
-        class="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-900/90 border border-slate-800/90 max-w-[235px] sm:max-w-[280px] shrink-0"
-        title="Perangkat lokal aktif di jaringan LAN"
-      >
-        <span class="relative flex h-2 w-2 shrink-0">
-          <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-60"></span>
-          <span class="relative inline-flex rounded-full h-2 w-2 bg-emerald-400"></span>
-        </span>
-        <div class="flex items-center gap-1.5 text-[11px] min-w-0 truncate">
-          <span id="header-device-name" class="font-medium text-slate-200 truncate">Memuat...</span>
-          <span class="text-slate-600 shrink-0">&bull;</span>
-          <span id="header-device-addr" class="font-mono text-slate-400 truncate select-text">—</span>
+      <!-- Right: Kirim Teks Window Button + Compact Local Device Pill -->
+      <div class="flex items-center gap-2 shrink-0">
+        <button
+          id="btn-open-text-window"
+          type="button"
+          class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-medium whitespace-nowrap bg-slate-900/90 hover:bg-slate-800 text-slate-200 border border-slate-800/90 hover:border-indigo-500/50 transition-colors shrink-0"
+          title="Buka jendela Kirim Teks LAN &amp; HP"
+        >
+          <svg class="w-3.5 h-3.5 text-indigo-400 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+          </svg>
+          <span>Kirim Teks</span>
+          <span
+            id="text-unread-badge"
+            class="hidden inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-500/25 text-indigo-200 border border-indigo-400/35"
+          >
+            <span id="text-unread-count">0</span>
+          </span>
+        </button>
+
+        <div
+          id="local-device-pill"
+          class="flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-slate-900/90 border border-slate-800/90 max-w-[175px] sm:max-w-[205px] shrink-0"
+          title="Perangkat lokal aktif di jaringan LAN"
+        >
+          <span class="relative flex h-2 w-2 shrink-0">
+            <span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-60"></span>
+            <span class="relative inline-flex rounded-full h-2 w-2 bg-emerald-400"></span>
+          </span>
+          <div class="flex items-center gap-1.5 text-[11px] min-w-0 truncate">
+            <span id="header-device-name" class="font-medium text-slate-200 truncate">Memuat...</span>
+            <span class="text-slate-600 shrink-0">&bull;</span>
+            <span id="header-device-addr" class="font-mono text-slate-400 truncate select-text">—</span>
+          </div>
         </div>
       </div>
     </div>

@@ -1,5 +1,5 @@
-use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -11,7 +11,8 @@ use tokio::sync::{watch, RwLock};
 use uuid::Uuid;
 
 use crate::crypto::{
-    blake3_block_digest, bytes_to_hex, compute_file_block_root, DeviceIdentity,
+    blake3_block_digest, bytes_to_hex, compute_file_block_root, device_id_from_pubkey,
+    DeviceIdentity,
 };
 use crate::protocol::{
     read_frame_bounded, write_frame, FileManifestEntry, Frame, OfferPayload, BLOCK_SIZE,
@@ -22,8 +23,8 @@ use crate::session_store::{SessionStore, StoredSession};
 use super::fs_ops::{connect_tuned_tls, create_tuned_tcp_listener, staging_part_path, tune_tcp_stream};
 use super::receiver::handle_incoming_connection;
 use super::{
-    IncomingTransferRequestEvent, TransferCompletedEvent, TransferDirection, TransferErrorEvent,
-    TransferEventSink, TransferManager, TransferProgressEvent, TransferStatus,
+    IncomingTextEvent, IncomingTransferRequestEvent, TransferCompletedEvent, TransferDirection,
+    TransferErrorEvent, TransferEventSink, TransferManager, TransferProgressEvent, TransferStatus,
 };
 
 struct TempTestDir(PathBuf);
@@ -50,6 +51,9 @@ struct TestSink {
     incoming_events: StdMutex<Vec<IncomingTransferRequestEvent>>,
     progress_events: StdMutex<Vec<TransferProgressEvent>>,
     warnings: StdMutex<Vec<String>>,
+    text_events: StdMutex<Vec<IncomingTextEvent>>,
+    blocked_text_peers: StdMutex<HashSet<String>>,
+    text_rate_limit_allow: StdMutex<bool>,
     incoming_tx: watch::Sender<bool>,
     incoming_rx: watch::Receiver<bool>,
     transferring_tx: watch::Sender<bool>,
@@ -78,6 +82,9 @@ impl TestSink {
             incoming_events: StdMutex::new(Vec::new()),
             progress_events: StdMutex::new(Vec::new()),
             warnings: StdMutex::new(Vec::new()),
+            text_events: StdMutex::new(Vec::new()),
+            blocked_text_peers: StdMutex::new(HashSet::new()),
+            text_rate_limit_allow: StdMutex::new(true),
             incoming_tx,
             incoming_rx,
             transferring_tx,
@@ -138,6 +145,13 @@ impl TestSink {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+
+    fn text_events(&self) -> Vec<IncomingTextEvent> {
+        self.text_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
 }
 
 impl TransferEventSink for TestSink {
@@ -192,6 +206,27 @@ impl TransferEventSink for TestSink {
             .unwrap_or_else(|e| e.into_inner())
             .push(event);
         let _ = self.completed_tx.send(true);
+    }
+
+    fn on_text_received(&self, event: IncomingTextEvent) {
+        self.text_events
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(event);
+    }
+
+    fn is_text_peer_blocked(&self, peer_id: &str) -> bool {
+        self.blocked_text_peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(peer_id)
+    }
+
+    fn check_and_record_text_rate(&self, _peer_id: &str) -> bool {
+        *self
+            .text_rate_limit_allow
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -1350,4 +1385,120 @@ async fn cancel_cleanup_removes_part_and_frees_controls_and_sessions() {
 
     let _ = proxy_shutdown_tx.send(true);
     let _ = shutdown_rx.send(true);
+}
+
+#[tokio::test]
+async fn text_message_mtls_roundtrip_block_and_rate_limit() {
+    let send_root = TempTestDir::new("ft_text_s");
+    let recv_root = TempTestDir::new("ft_text_r");
+
+    let (sender_mgr, send_id, _) = setup_manager(&send_root, false);
+    let (recv_mgr, recv_id, _) = setup_manager(&recv_root, true);
+
+    let recv_sink = Arc::new(TestSink::new());
+    let (port, shutdown_tx) =
+        start_loopback_receiver(&recv_mgr, Arc::clone(&recv_sink) as Arc<dyn TransferEventSink>)
+            .await;
+
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let expected_sender_id = device_id_from_pubkey(&send_id.pubkey);
+
+    // 1. Happy path: mTLS text delivery succeeds and preserves allowed whitespace/punctuation
+    sender_mgr
+        .send_text_message(
+            recv_id.pubkey,
+            loopback,
+            port,
+            "Sender".to_string(),
+            "msg-1".to_string(),
+            "Halo\nBaris\t2 <ok>".to_string(),
+            1_700_000_001,
+        )
+        .await
+        .expect("happy-path send_text_message should succeed");
+
+    let events = recv_sink.text_events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].message_id, "msg-1");
+    assert_eq!(events[0].sender_id, expected_sender_id);
+    assert_eq!(events[0].sender_name, "Sender");
+    assert_eq!(events[0].text, "Halo\nBaris\t2 <ok>");
+    assert_eq!(events[0].sent_at_unix, 1_700_000_001);
+
+    // 2. Blocked peer: rejected cleanly and no event emitted
+    recv_sink
+        .blocked_text_peers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(expected_sender_id.clone());
+
+    let blocked_err = sender_mgr
+        .send_text_message(
+            recv_id.pubkey,
+            loopback,
+            port,
+            "Sender".to_string(),
+            "msg-2".to_string(),
+            "Pesan terblokir".to_string(),
+            1_700_000_002,
+        )
+        .await
+        .expect_err("blocked peer must be rejected");
+    assert!(
+        blocked_err.contains("diblokir"),
+        "expected friendly blocked error, got: {blocked_err}"
+    );
+    assert_eq!(recv_sink.text_events().len(), 1);
+
+    // 3. Rate limit: unblock peer, disallow rate-limit check, assert friendly rejection
+    recv_sink
+        .blocked_text_peers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&expected_sender_id);
+    *recv_sink
+        .text_rate_limit_allow
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = false;
+
+    let rate_err = sender_mgr
+        .send_text_message(
+            recv_id.pubkey,
+            loopback,
+            port,
+            "Sender".to_string(),
+            "msg-3".to_string(),
+            "Pesan kena limit".to_string(),
+            1_700_000_003,
+        )
+        .await
+        .expect_err("rate-limited peer must be rejected");
+    assert!(
+        rate_err.contains("Terlalu banyak"),
+        "expected friendly rate-limit error, got: {rate_err}"
+    );
+    assert_eq!(recv_sink.text_events().len(), 1);
+
+    // 4. MITM / wrong pubkey: fails at mTLS handshake without delivering message
+    *recv_sink
+        .text_rate_limit_allow
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = true;
+
+    let mitm_err = sender_mgr
+        .send_text_message(
+            [0xAA; 32],
+            loopback,
+            port,
+            "Sender".to_string(),
+            "msg-4".to_string(),
+            "Pesan MITM".to_string(),
+            1_700_000_004,
+        )
+        .await
+        .expect_err("mismatched pubkey must fail mTLS handshake");
+    assert!(!mitm_err.is_empty());
+    assert_eq!(recv_sink.text_events().len(), 1);
+
+    let _ = shutdown_tx.send(true);
 }
